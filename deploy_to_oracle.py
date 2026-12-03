@@ -15,6 +15,9 @@ FILES_TO_SYNC = [
     ("src/scanners/daily_4pm_intraday_summary.py", f"{REMOTE_DIR}/src/scanners/daily_4pm_intraday_summary.py"),
     ("src/scanners/options_data_provider.py", f"{REMOTE_DIR}/src/scanners/options_data_provider.py"),
     ("src/scanners/sensex_hero_zero_expiry_scanner.py", f"{REMOTE_DIR}/src/scanners/sensex_hero_zero_expiry_scanner.py"),
+    ("src/scanners/run_nifty_swing_bot_alert.py", f"{REMOTE_DIR}/src/scanners/run_nifty_swing_bot_alert.py"),
+    ("src/scanners/crude_master_analyzer.py", f"{REMOTE_DIR}/src/scanners/crude_master_analyzer.py"),
+    ("run_nifty_swing_bot_alert.py", f"{REMOTE_DIR}/run_nifty_swing_bot_alert.py"),
     ("execute_sensex_hero_zero.py", f"{REMOTE_DIR}/execute_sensex_hero_zero.py"),
     ("tests/test_news_scanner_with_twitter.py", f"{REMOTE_DIR}/tests/test_news_scanner_with_twitter.py"),
     ("tests/test_intraday_eod_square_off.py", f"{REMOTE_DIR}/tests/test_intraday_eod_square_off.py"),
@@ -48,6 +51,9 @@ def main():
         "cp src/scanners/intraday_trade_monitor.py src/scanners/intraday_trade_monitor.py.bak 2>/dev/null || true; "
         "cp src/scanners/daily_4pm_intraday_summary.py src/scanners/daily_4pm_intraday_summary.py.bak 2>/dev/null || true; "
         "cp src/scanners/options_data_provider.py src/scanners/options_data_provider.py.bak 2>/dev/null || true; "
+        "cp src/scanners/run_nifty_swing_bot_alert.py src/scanners/run_nifty_swing_bot_alert.py.bak 2>/dev/null || true; "
+        "cp run_nifty_swing_bot_alert.py run_nifty_swing_bot_alert.py.bak 2>/dev/null || true; "
+        "cp /home/ubuntu/NiftyScanner/vm_crontab_master.txt /home/ubuntu/NiftyScanner/vm_crontab_master.txt.bak 2>/dev/null || true; "
         "echo 'Remote backups created successfully'"
     ]
     if not run_cmd(backup_cmd):
@@ -75,11 +81,13 @@ def main():
         "src/scanners/run_btst_options_scan_powerful_sl.py "
         "src/scanners/intraday_trade_monitor.py "
         "src/scanners/daily_4pm_intraday_summary.py "
-        "src/scanners/options_data_provider.py && "
+        "src/scanners/options_data_provider.py "
+        "src/scanners/run_nifty_swing_bot_alert.py "
+        "run_nifty_swing_bot_alert.py && "
         "echo 'All scanner scripts compiled successfully on Oracle VM!'"
     ]
     run_cmd(test_cmd)
-    print("\n=== Deployment and Verification Complete! ===")
+    print("\n=== Code Deployment and Verification Complete! ===")
 
 
 if __name__ == "__main__":

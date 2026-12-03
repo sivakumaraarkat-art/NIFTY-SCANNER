@@ -106,7 +106,8 @@ def is_sensex_expiry_day(check_dt: datetime = None) -> tuple[bool, str]:
 def run_scanner(script_name: str, args: list[str]) -> int:
     """Execute the actual scanner script with given arguments."""
     script_path = ROOT / "src" / "scanners" / script_name
-    cmd = [sys.executable, str(script_path)] + args
+    filtered_args = [a for a in args if a not in ["NIFTY", "SENSEX", "BOTH"]]
+    cmd = [sys.executable, str(script_path)] + filtered_args
     print(f"🚀 Executing: {' '.join(cmd)}")
     try:
         result = subprocess.run(cmd, capture_output=False, text=True, timeout=300)
@@ -126,7 +127,13 @@ def main():
                         help="Which symbol to run (default: BOTH)")
     parser.add_argument("--dry-run", action="store_true", help="Check expiry logic without running scanner")
     parser.add_argument("--force", action="store_true", help="Force run regardless of expiry day")
-    args = parser.parse_args()
+    parser.add_argument("--no-gtt", action="store_true", help="Disable automatic Zerodha GTT placement")
+    parser.add_argument("--auto-gtt", action="store_true", help="Force automatic Zerodha GTT placement")
+    parser.add_argument("--min-prem", type=float, default=8.0, help="Minimum entry premium")
+    parser.add_argument("--max-prem", type=float, default=15.0, help="Maximum entry premium")
+    parser.add_argument("--lots", type=int, default=4, help="Target lots")
+    parser.add_argument("--capital", type=float, default=1500.0, help="Capital budget")
+    args, unknown = parser.parse_known_args()
 
     now = datetime.now()
     today_str = now.strftime("%A, %d-%b-%Y %H:%M IST")
@@ -166,9 +173,8 @@ def main():
         print(f"{'='*70}")
         nifty_args = sys.argv[1:]  # Pass through remaining args
         nifty_args = [a for a in nifty_args if a not in ["--symbol", "NIFTY", "BOTH", "--dry-run", "--force"]]
-        # Default NIFTY args
         if "--force" not in nifty_args:
-            nifty_args.append("--force")  # Override scanner's own expiry check
+            nifty_args.append("--force")
         ret = run_scanner("nifty_hero_zero_expiry_scanner.py", nifty_args)
         if ret != 0:
             print(f"❌ NIFTY scanner exited with code {ret}")
@@ -182,8 +188,7 @@ def main():
         sensex_args = [a for a in sensex_args if a not in ["--symbol", "NIFTY", "BOTH", "--dry-run", "--force"]]
         if "--force" not in sensex_args:
             sensex_args.append("--force")
-        # Add --auto-gtt for SENSEX on expiry days (wrapper controls GTT deployment)
-        if "--auto-gtt" not in sensex_args:
+        if "--auto-gtt" not in sensex_args and "--no-gtt" not in sensex_args:
             sensex_args.append("--auto-gtt")
         ret = run_scanner("sensex_hero_zero_expiry_scanner.py", sensex_args)
         if ret != 0:
