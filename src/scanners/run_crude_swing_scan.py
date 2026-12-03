@@ -2,6 +2,7 @@ import sys
 import os
 import argparse
 from pathlib import Path
+from typing import Optional
 
 # Ensure UTF-8 output encoding on Windows
 if sys.platform == 'win32':
@@ -13,7 +14,10 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from src.scanners.options_data_provider import get_kite_client, resolve_all_candidates
+from src.scanners.options_data_provider import get_kite_client, resolve_all_candidates, get_sector_group
+
+def get_stock_sector(symbol: str) -> Optional[str]:
+    return get_sector_group(symbol)
 
 def main():
     print("==================================================================================")
@@ -27,7 +31,7 @@ def main():
 
     try:
         insts = kite.instruments("MCX")
-        futures = [i for i in insts if "CRUDEOIL" in i.get("name", "").upper() and i.get("instrument_type") == "FUT"]
+        futures = [i for i in insts if "CRUDEOIL" in i.get("name", "").upper() and i.get("instrument_type"] == "FUT"]
         futures.sort(key=lambda x: str(x.get("expiry", "")))
         if not futures:
             print("No MCX Crude futures found.")
