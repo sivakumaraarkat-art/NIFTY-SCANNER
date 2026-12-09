@@ -686,7 +686,7 @@ def should_deploy_gtt(args: argparse.Namespace) -> bool:
 
     if hour == 14 and 25 <= minute <= 35:
         return True
-    if hour == 15 and 3 <= minute <= 8:
+    if hour == 14 and 50 <= minute <= 59:
         return True
     return False
 
