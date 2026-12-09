@@ -30,8 +30,11 @@ CRON_TZ=Asia/Kolkata
 50 09 * * 1-5 flock -w 300 /tmp/intraday_scan.lock bash -lc 'cd /home/ubuntu/NiftyScanner/STOCK_SWING_V1_updated && PYTHONPATH=/home/ubuntu/NiftyScanner/nifty_v14_7/venv/lib/python3.12/site-packages /usr/bin/python3 src/scanners/run_options_intraday_scan_powerful_sl.py --use-news-candidates --min-score 90 --max-daily-trades 10 --max-trades-per-scan 2 >> /home/ubuntu/NiftyScanner/cron_logs/cron_intraday.log 2>&1'
 20,50 10-14 * * 1-5 flock -w 300 /tmp/intraday_scan.lock bash -lc 'cd /home/ubuntu/NiftyScanner/STOCK_SWING_V1_updated && PYTHONPATH=/home/ubuntu/NiftyScanner/nifty_v14_7/venv/lib/python3.12/site-packages /usr/bin/python3 src/scanners/run_options_intraday_scan_powerful_sl.py --use-news-candidates --min-score 90 --max-daily-trades 10 --max-trades-per-scan 2 >> /home/ubuntu/NiftyScanner/cron_logs/cron_intraday.log 2>&1'
 
-# 8b. MCX Crude Oil Momentum Scan (Runs daily at 10:00 AM)
-00 10 * * 1-5 cd /home/ubuntu/NiftyScanner/STOCK_SWING_V1_updated && PYTHONPATH=/home/ubuntu/NiftyScanner/nifty_v14_7/venv/lib/python3.12/site-packages /usr/bin/python3 src/scanners/run_crude_swing_scan.py >> /home/ubuntu/NiftyScanner/cron_logs/cron_crude.log 2>&1
+# 8b. MCX Crude Oil Momentum Scan (Runs at 10:00 AM, 06:00 PM, 08:00 PM, 10:00 PM IST for evening MCX session)
+# 8b. MCX Crude Oil Momentum Scan (Volatility-Optimized: 10:00 AM, 05:30 PM, 07:30 PM, 09:00 PM, 10:30 PM IST)
+00 10 * * 1-5 cd /home/ubuntu/NiftyScanner/STOCK_SWING_V1_updated && PYTHONPATH=/home/ubuntu/NiftyScanner/nifty_v14_7/venv/lib/python3.12/site-packages /usr/bin/python3 src/scanners/crude_master_analyzer.py --telegram >> /home/ubuntu/NiftyScanner/cron_logs/cron_crude.log 2>&1
+30 17,19,22 * * 1-5 cd /home/ubuntu/NiftyScanner/STOCK_SWING_V1_updated && PYTHONPATH=/home/ubuntu/NiftyScanner/nifty_v14_7/venv/lib/python3.12/site-packages /usr/bin/python3 src/scanners/crude_master_analyzer.py --telegram >> /home/ubuntu/NiftyScanner/cron_logs/cron_crude.log 2>&1
+00 21 * * 1-5 cd /home/ubuntu/NiftyScanner/STOCK_SWING_V1_updated && PYTHONPATH=/home/ubuntu/NiftyScanner/nifty_v14_7/venv/lib/python3.12/site-packages /usr/bin/python3 src/scanners/crude_master_analyzer.py --telegram >> /home/ubuntu/NiftyScanner/cron_logs/cron_crude.log 2>&1
 
 # 8c. Intraday Trade Monitor & Target/SL Tracker (Every 2 min from 09:52 AM to 03:30 PM, plus 03:58 PM pre-summary)
 52-58/2 09 * * 1-5 cd /home/ubuntu/NiftyScanner/STOCK_SWING_V1_updated && PYTHONPATH=/home/ubuntu/NiftyScanner/nifty_v14_7/venv/lib/python3.12/site-packages /usr/bin/python3 src/scanners/intraday_trade_monitor.py >> /home/ubuntu/NiftyScanner/cron_logs/cron_intraday_monitor.log 2>&1
