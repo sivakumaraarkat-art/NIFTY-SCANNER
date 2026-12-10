@@ -605,7 +605,7 @@ def deploy_automated_sensex_gtt(kite: Any, candidate: Dict[str, Any]) -> Optiona
         return None
 
     exchange = "BFO"
-    product = "MIS"
+    product = "NRML"
     qty = int(candidate.get("total_shares", 80))
     ltp = float(candidate.get("ltp", 10.0))
 

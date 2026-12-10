@@ -175,6 +175,9 @@ def check_and_attach_oco(kite, verbose=False):
         if qty <= 0:
             continue
 
+        # GTT orders require NRML or CNC product type (MIS is not supported by Zerodha GTT)
+        product = "NRML" if product == "MIS" else product
+
         # Check if already protected
         if sym in active_symbols_with_oco or sym in attached:
             if verbose:
@@ -225,12 +228,12 @@ def check_and_attach_oco(kite, verbose=False):
             print(f"   • Attaching OCO Stop Loss @ ₹{sl:.2f} | Target @ ₹{target:.2f}...")
 
         if is_hero_zero:
-            # 3-leg OCO for Hero Zero: SL, T1, T2
-            trigger_values = [sl, target, t2]
+            # Zerodha GTT OCO supports exactly 2 trigger values: SL + Target.
+            # Use T1 as the target leg; T2 is tracked as an informational tier only.
+            trigger_values = [sl, target]
             sell_orders = [
                 {"transaction_type": kite.TRANSACTION_TYPE_SELL, "quantity": qty, "order_type": kite.ORDER_TYPE_LIMIT, "product": product, "price": sl_limit},
                 {"transaction_type": kite.TRANSACTION_TYPE_SELL, "quantity": qty, "order_type": kite.ORDER_TYPE_LIMIT, "product": product, "price": target},
-                {"transaction_type": kite.TRANSACTION_TYPE_SELL, "quantity": qty, "order_type": kite.ORDER_TYPE_LIMIT, "product": product, "price": t2},
             ]
         else:
             # Standard 2-leg OCO
@@ -267,19 +270,19 @@ def check_and_attach_oco(kite, verbose=False):
             # Send Telegram Alert
             if is_hero_zero:
                 msg = (
-                    f"🎉 <b>HERO ZERO GTT FILLED & 3-LEG OCO ATTACHED</b>\n"
+                    f"🎉 <b>HERO ZERO GTT FILLED & 2-LEG OCO ATTACHED</b>\n"
                     f"──────────────────────────\n"
                     f"📦 <b>Symbol:</b> {sym} ({exchange})\n"
                     f"• <b>Filled Qty:</b> {qty} shares @ ₹{avg_price:.2f}\n"
                     f"• <b>Product:</b> {product}\n"
                     f"──────────────────────────\n"
-                    f"🛡️ <b>3-LEG OCO PROTECTION ACTIVE:</b>\n"
+                    f"🛡️ <b>2-LEG OCO PROTECTION ACTIVE:</b>\n"
                     f"• 🛑 <b>Stop Loss:</b> ₹{sl:.2f} ({((sl-avg_price)/avg_price*100):+.1f}%)\n"
                     f"• 🥇 <b>Target 1 (2x):</b> ₹{target:.2f} ({((target-avg_price)/avg_price*100):+.1f}%)\n"
-                    f"• 🚀 <b>Target 2 (4x):</b> ₹{t2:.2f} ({((t2-avg_price)/avg_price*100):+.1f}%)\n"
+                    f"• 🚀 <b>Target 2 (4x):</b> ₹{t2:.2f} ({((t2-avg_price)/avg_price*100):+.1f}%) <i>(track tier)</i>\n"
                     f"• 🆔 <b>GTT ID:</b>   #{gid}\n"
                     f"──────────────────────────\n"
-                    f"✅ <i>Your position is 100% protected on Zerodha exchange servers!</i>"
+                    f"✅ <i>Your position is protected on Zerodha exchange servers!</i>"
                 )
             else:
                 msg = (

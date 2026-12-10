@@ -172,7 +172,7 @@ def main():
         print("🚀 EXECUTING NIFTY HERO ZERO SCANNER")
         print(f"{'='*70}")
         nifty_args = sys.argv[1:]  # Pass through remaining args
-        nifty_args = [a for a in nifty_args if a not in ["--symbol", "NIFTY", "BOTH", "--dry-run", "--force"]]
+        nifty_args = [a for a in nifty_args if a not in ["--symbol", "NIFTY", "SENSEX", "BOTH", "--dry-run", "--force"]]
         if "--force" not in nifty_args:
             nifty_args.append("--force")
         ret = run_scanner("nifty_hero_zero_expiry_scanner.py", nifty_args)
@@ -185,7 +185,7 @@ def main():
         print("🚀 EXECUTING SENSEX HERO ZERO SCANNER")
         print(f"{'='*70}")
         sensex_args = sys.argv[1:]
-        sensex_args = [a for a in sensex_args if a not in ["--symbol", "NIFTY", "BOTH", "--dry-run", "--force"]]
+        sensex_args = [a for a in sensex_args if a not in ["--symbol", "NIFTY", "SENSEX", "BOTH", "--dry-run", "--force"]]
         if "--force" not in sensex_args:
             sensex_args.append("--force")
         if "--auto-gtt" not in sensex_args and "--no-gtt" not in sensex_args:
