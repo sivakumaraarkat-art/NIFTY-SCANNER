@@ -13,6 +13,13 @@ import requests
 from dotenv import load_dotenv
 
 ROOT = Path(__file__).resolve().parents[2]
+import sys  # noqa: E402
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+try:
+    from src.scanners import strategy_rules as rules
+except ImportError:
+    import strategy_rules as rules  # type: ignore[no-redef]
 load_dotenv()
 IST = ZoneInfo("Asia/Kolkata")
 DIVIDER = "──────────────────────"
@@ -55,7 +62,7 @@ def send_telegram_message(message: str) -> bool:
             )
             response.raise_for_status()
         except Exception as exc:
-            print(f"Telegram delivery error: {exc}")
+            print(f"Telegram delivery error: {rules.redact_secrets(exc)}")
             success = False
     return success
 
@@ -149,8 +156,11 @@ def reconcile_final_eod_trades() -> None:
                 data_status="eod_squared_off_fallback",
             )
             trade["target_reached_time"] = None
-            trade["pnl"] = (close_price - entry) * trade.get("lots", 1) * trade.get("lot_size", 1)
+            qty = int(trade.get("lots", 1) or 1) * int(trade.get("lot_size", 1) or 1)
+            trade["pnl"] = (close_price - entry) * qty
             trade["pnl_pct"] = (close_price - entry) / entry * 100 if entry else 0.0
+            trade["charges"] = rules.option_round_trip_charges(entry, close_price, qty, rules.exchange_for_symbol(trade.get("option_symbol", "")))
+            trade["net_pnl"] = trade["pnl"] - trade["charges"]
 
     state["updated_at"] = now.isoformat()
     atomic_write_json(STATE_FILE, state)
@@ -162,19 +172,26 @@ def render_report() -> str | None:
     if not trades:
         return None
 
+    def trade_charges(t: dict[str, Any]) -> float:
+        if t.get("status") != "CLOSED":
+            return 0.0
+        if t.get("charges") is not None:
+            return float(t["charges"])
+        qty = int(t.get("lots", 1) or 1) * int(t.get("lot_size", 1) or 1)
+        return rules.option_round_trip_charges(float(t.get("entry_price") or 0), float(t.get("close_price") or 0),
+                                               qty, rules.exchange_for_symbol(t.get("option_symbol", "")))
+
     total_trades = len(trades)
-    wins = [
-        t for t in trades
-        if t.get("close_reason") in {"T1_HIT", "T2_HIT"}
-        or (t.get("close_reason") == "EOD_SQUARE_OFF" and float(t.get("pnl", 0) or 0) > 0)
-    ]
-    losses = [
-        t for t in trades
-        if t.get("close_reason") == "SL_HIT"
-        or (t.get("close_reason") == "EOD_SQUARE_OFF" and float(t.get("pnl", 0) or 0) < 0)
-    ]
-    win_rate = (len(wins) / total_trades * 100) if total_trades > 0 else 0.0
-    net_pnl = sum(float(t.get("pnl", 0) or 0) for t in trades)
+    closed = [t for t in trades if t.get("status") == "CLOSED"]
+    # Win/loss is judged on the trade's own P&L, and the rate only counts closed trades
+    # (open trades in the denominator produced readings like "20% (2W / 1L)").
+    wins = [t for t in closed if float(t.get("pnl", 0) or 0) > 0]
+    losses = [t for t in closed if float(t.get("pnl", 0) or 0) < 0]
+    open_count = total_trades - len(closed)
+    win_rate = (len(wins) / len(closed) * 100) if closed else 0.0
+    gross_pnl = sum(float(t.get("pnl", 0) or 0) for t in trades)
+    total_charges = sum(trade_charges(t) for t in trades)
+    net_pnl = gross_pnl - total_charges
     total_capital = sum(float(t.get("capital", 0) or 0) for t in trades)
 
     lines = [
@@ -182,7 +199,8 @@ def render_report() -> str | None:
         f"📅 <b>Date:</b>          <code>{datetime.now(IST).strftime('%d-%b-%Y')}</code>",
         f"🔄 <b>Scans Executed:</b> <code>{scan_count} (1-Hour Interval)</code>",
         f"🔍 <b>Unique Signals:</b> <code>{total_trades} Setups (Cap: Max {MAX_DAILY_TRADES}/Day)</code>",
-        f"🎯 <b>Win Rate:</b>      <b>{win_rate:.1f}%</b> ({len(wins)}W / {len(losses)}L)", DIVIDER,
+        f"🎯 <b>Win Rate:</b>      <b>{win_rate:.1f}%</b> ({len(wins)}W / {len(losses)}L"
+        + (f" / {open_count} open" if open_count else "") + ")", DIVIDER,
         "💰 <b>TRADE-BY-TRADE P&L BREAKDOWN</b>",
     ]
 
@@ -225,6 +243,10 @@ def render_report() -> str | None:
             status_str = f"<b>SL HIT 🛑</b>{show_time_str}"
             display_price = f"SL (₹{trade.get('stop_loss', 0):.2f})"
             icon = "🔴"
+        elif reason == "TIME_STOP":
+            icon = "🟢" if pnl > 0 else ("🔴" if pnl < 0 else "⚪")
+            status_str = f"<b>TIME STOP ⏳ (no progress in {rules.TIME_STOP_MINUTES} min)</b>"
+            display_price = f"Exit (₹{close_price:.2f})"
         elif reason == "EOD_SQUARE_OFF":
             tag = "PROFIT" if pnl > 0 else ("LOSS" if pnl < 0 else "FLAT")
             icon = "🟢" if pnl > 0 else ("🔴" if pnl < 0 else "⚪")
@@ -246,13 +268,17 @@ def render_report() -> str | None:
             f"└─ 💵 <b>P&L:</b>    <b>{pnl_str}</b> (<b>{pct_str}</b>)",
         ])
 
-    net_pnl_str = f"+₹{net_pnl:,.2f}" if net_pnl >= 0 else f"-₹{abs(net_pnl):,.2f}"
+    def money(v: float) -> str:
+        return f"+₹{v:,.2f}" if v >= 0 else f"-₹{abs(v):,.2f}"
+
     net_pct = (net_pnl / total_capital * 100) if total_capital > 0 else 0.0
 
     lines.extend([
         DIVIDER,
         f"💼 <b>TOTAL CAPITAL:</b> <code>₹{total_capital:,.0f}</code>",
-        f"💰 <b>NET P&L TODAY:</b>  <b>{net_pnl_str}</b> (<b>{net_pct:+.1f}%</b>)",
+        f"📊 <b>GROSS P&L:</b>      <code>{money(gross_pnl)}</code>",
+        f"🧾 <b>CHARGES (est.):</b> <code>-₹{total_charges:,.2f}</code>",
+        f"💰 <b>NET P&L TODAY:</b>  <b>{money(net_pnl)}</b> (<b>{net_pct:+.1f}%</b>)",
         DIVIDER,
         "<i>Summary excludes duplicate scans of the same contract. Hit times have minute precision, not exact seconds. Legacy records require reconciliation. The partial signal minute is excluded. Exit uses the first threshold candle; same-candle T2 takes precedence over T1.</i>"
     ])

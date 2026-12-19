@@ -38,6 +38,13 @@ try:
 except ImportError:
     KiteConnect = None
 
+try:
+    from src.scanners import strategy_rules as rules
+except ImportError:
+    import strategy_rules as rules  # type: ignore[no-redef]
+
+_LOG_DIR = Path(__file__).resolve().parents[2] / "logs"
+
 # Known Index Spot symbol mappings on Kite
 INDEX_MAP = {
     "NIFTY": "NSE:NIFTY 50",
@@ -563,7 +570,7 @@ def implied_volatility(
     opt_type: str = "CE",
     default_iv: float = 0.25
 ) -> float:
-    t_years = max(t_days / 365.0, 1.0 / 365.0)
+    t_years = max(t_days / 365.0, (15.0 / (60 * 24)) / 365.0)
     intrinsic = max(0.0, spot - strike) if opt_type.upper() == "CE" else max(0.0, strike - spot)
     if price <= intrinsic or price <= 0.05:
         return default_iv
@@ -592,7 +599,7 @@ def calculate_greeks(
     iv_pct: float,
     opt_type: str = "CE"
 ) -> Tuple[float, float, float]:
-    T = max(t_days / 365.0, 1.0 / 365.0)
+    T = max(t_days / 365.0, (15.0 / (60 * 24)) / 365.0)
     sigma = max(iv_pct, 0.05)
     d1 = (math.log(spot / strike) + (r + 0.5 * sigma ** 2) * T) / (sigma * math.sqrt(T))
     d2 = d1 - sigma * math.sqrt(T)
@@ -687,7 +694,41 @@ def calculate_powerful_sl_engine(
 # ──────────────────────────────────────────────────────────────
 
 def is_realized_volatility_too_high(realized_volatility: float) -> bool:
-    return realized_volatility > 35.0
+    return rules.is_realized_volatility_too_high(realized_volatility)
+
+
+def get_realized_vol(kite: Any, symbol: str, spot_quotes: Optional[Dict[str, Any]] = None) -> Optional[float]:
+    """Correctly annualised realised volatility (%), cached per symbol per day in logs/."""
+    today_str = datetime.date.today().strftime("%Y%m%d")
+    cache_path = _LOG_DIR / f"rv_cache_{today_str}.json"
+    cache: Dict[str, Any] = {}
+    try:
+        if cache_path.exists():
+            cache = json.loads(cache_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        cache = {}
+    if symbol in cache:
+        return cache[symbol]
+
+    rv = None
+    try:
+        spot_key = f"NSE:{symbol}"
+        q = (spot_quotes or {}).get(spot_key) or kite.quote([spot_key]).get(spot_key, {})
+        token = q.get("instrument_token")
+        if token:
+            end_dt = datetime.datetime.combine(datetime.date.today(), datetime.time(0, 0))
+            start_dt = end_dt - datetime.timedelta(days=30)
+            rv = rules.realized_vol_pct(kite.historical_data(token, start_dt, end_dt, "5minute"))
+    except Exception:
+        return None  # non-blocking: a data hiccup must not skip the trade
+
+    cache[symbol] = round(rv, 2) if rv is not None else None
+    try:
+        _LOG_DIR.mkdir(parents=True, exist_ok=True)
+        cache_path.write_text(json.dumps(cache), encoding="utf-8")
+    except OSError:
+        pass
+    return rv
 
 
 def resolve_option_candidate(
@@ -702,6 +743,7 @@ def resolve_option_candidate(
     min_dte: int = 0,
     spot_quotes: Optional[Dict[str, Any]] = None,
     pre_open_mode: bool = False,
+    results_calendar: Optional[Dict[str, List[str]]] = None,
 ) -> Optional[Dict[str, Any]]:
     opt_type = "PE" if "BEARISH" in sentiment.upper() else "CE"
     symbol = symbol.strip().upper()
@@ -755,6 +797,7 @@ def resolve_option_candidate(
     lot_size = FALLBACK_LOT_SIZES.get(symbol, 100 if is_crude else 500)
     atm_strike = spot_price
     t_days = 20
+    t_days_frac = 20.0
 
     # Match exact option contract from Master (NFO/BFO/MCX)
     if nfo_instruments:
@@ -778,6 +821,7 @@ def resolve_option_candidate(
             if nearest_exp is None:
                 return None
             t_days = max(1, (nearest_exp - today).days)
+            t_days_frac = rules.days_to_expiry(nearest_exp)
             exp_opts = [i for i in sym_opts if i["expiry"] == nearest_exp]
             strikes = sorted(list(set(i["strike"] for i in exp_opts)))
             if strikes:
@@ -868,6 +912,13 @@ def resolve_option_candidate(
         )
         return None
 
+    # Quality Shield 2b: a live two-sided book is required. A missing bid or ask used to
+    # leave spread_pct at 0, which passed the spread shield AND earned the liquidity bonus.
+    has_live_depth = bid_price > 0 and ask_price > 0
+    if not pre_open_mode and not has_live_depth:
+        print(f"⚠️ SKIPPED: {symbol} {tradingsymbol} has no live bid/ask depth. Liquidity unknown.")
+        return None
+
     # Quality Shield 3: Tight Liquidity Spread Shield (skipped in pre-open before 09:15 NFO start)
     max_spread = 2.8 if is_btst else 2.5
     if not pre_open_mode and spread_pct > max_spread:
@@ -906,18 +957,16 @@ def resolve_option_candidate(
             print(f"⚠️ SKIPPED: {symbol} is BE/BZ series (trade-to-trade). No intraday exit for BTST.")
             return None
 
-    # ─── P6: EARNINGS CALENDAR AVOIDANCE ───
-    # Skip stocks with earnings in next 3 days (high gap risk)
-    # This would ideally fetch from NSE calendar; placeholder for now
-    EARNINGS_AVOID_DAYS = 3
-    # Note: In production, fetch from NSE API or maintain calendar
-    # earnings_date = get_next_earnings_date(symbol)
-    # if earnings_date and (earnings_date - today).days <= EARNINGS_AVOID_DAYS:
-    #     print(f"⚠️ SKIPPED: {symbol} has earnings within {EARNINGS_AVOID_DAYS} days. Gap risk.")
-    #     return None
+    # ─── P6: RESULTS CALENDAR AVOIDANCE (BTST) ───
+    # Financial results within RESULTS_AVOID_DAYS = overnight gap risk the stop cannot cover.
+    # Calendar comes from NSE board-meeting filings (cached daily); if NSE is unreachable
+    # the filter is skipped with a warning rather than blocking every trade.
+    if is_btst and not is_index and not is_crude and rules.has_results_soon(symbol, today, results_calendar):
+        print(f"⚠️ SKIPPED: {symbol} has financial results within {rules.RESULTS_AVOID_DAYS} days. Overnight gap risk.")
+        return None
 
-    iv = implied_volatility(option_ltp, spot_price, atm_strike, t_days, r=0.07, opt_type=opt_type)
-    delta, theta, vega = calculate_greeks(spot_price, atm_strike, t_days, r=0.07, iv_pct=iv, opt_type=opt_type)
+    iv = implied_volatility(option_ltp, spot_price, atm_strike, t_days_frac, r=0.07, opt_type=opt_type)
+    delta, theta, vega = calculate_greeks(spot_price, atm_strike, t_days_frac, r=0.07, iv_pct=iv, opt_type=opt_type)
 
     sl_data = calculate_powerful_sl_engine(
         entry_price=option_ltp,
@@ -971,18 +1020,13 @@ def resolve_option_candidate(
         )
         return None
 
-    # Quality & Conviction Calibration:
-    # 1. Reward tight bid-ask spread (high institutional liquidity)
-    if spread_pct <= 2.5:
-        sentiment_score = min(98, sentiment_score + 4)
-    elif spread_pct > 5.0:
+    # Quality & Conviction Calibration (no automatic bonuses).
+    # The old +4 "tight spread <= 2.5%" and +3 "ATM delta" bonuses fired on nearly every
+    # candidate (the spread shield already caps spreads at 2.5% and the strike is always ATM),
+    # so --min-score 90 really meant ~83. Only a genuinely tight book (<= 1%) now earns +2.
+    if spread_pct > 5.0:
         warning_flags.append(f"⚠️ Wide Spread ({spread_pct:.1f}%)")
-        if spread_pct > 8.0:
-            sentiment_score = max(0, sentiment_score - 15)
-
-    # 2. Reward optimal ATM delta efficiency (~0.45 to 0.55 capture speed)
-    if 0.44 <= abs(delta) <= 0.56:
-        sentiment_score = min(98, sentiment_score + 3)
+    sentiment_score = max(0, min(98, sentiment_score + rules.liquidity_score_adjustment(spread_pct, has_live_depth)))
 
     if iv * 100 > 35.0:
         warning_flags.append(f"🔥 High IV ({iv*100:.0f}% Vega Risk)")
@@ -1045,7 +1089,21 @@ def resolve_option_candidate(
     # Recompute sizing & actual risk AFTER any SL override
     risk_per_share = sl_data["sl_risk"]
     risk_per_lot = risk_per_share * lot_size
-    if risk_per_lot > 0:
+    if is_btst:
+        # Overnight the stop cannot fill until the next open: size on the larger of the stop
+        # distance and a realistic gap loss (backtest: gaps through the stop averaged -23%,
+        # worst -41%). If even one lot breaks the 1% budget, the trade is skipped.
+        recommended_lots = rules.btst_lots(option_ltp, lot_size, account_size, risk_per_share)
+        if recommended_lots <= 0:
+            gap_loss = option_ltp * rules.BTST_GAP_LOSS_PCT / 100.0 * lot_size
+            print(
+                f"⚠️ SKIPPED: {symbol} {tradingsymbol} one lot risks ₹{gap_loss:,.0f} on a "
+                f"{rules.BTST_GAP_LOSS_PCT:g}% overnight gap (> ₹{account_risk_budget:,.0f} budget)."
+            )
+            return None
+        # Targets from the FINAL stop, so gap protection cannot push reward:risk below 1.5R.
+        t1, t2 = rules.btst_targets(option_ltp, sl_data["powerful_sl"])
+    elif risk_per_lot > 0:
         recommended_lots = max(1, int(account_risk_budget / risk_per_lot))
     if iv * 100 > 40.0 and recommended_lots > 1:
         recommended_lots = max(1, recommended_lots // 2)
@@ -1057,31 +1115,19 @@ def resolve_option_candidate(
     total_shares = recommended_lots * lot_size
     capital_needed = round(total_shares * option_ltp, 2)
     max_risk_actual = round(total_shares * risk_per_share, 2)
+    gap_risk = round(total_shares * option_ltp * rules.BTST_GAP_LOSS_PCT / 100.0, 2) if is_btst else None
 
-    # ─── P1: REALIZED VOLATILITY FILTER ───
-    # Reject erratic high-vol trades (RV > 35%); low realized volatility is allowed.
-    # Uses spot 5-min data from last 20 sessions (cached)
+    # ─── P1: REALIZED VOLATILITY GUARD ───
+    # Annualised from in-session 5-minute returns over the last ~20 sessions
+    # (sqrt(75 bars x 252 days); overnight gaps excluded). The old code used sqrt(288),
+    # a 24-hour day, so its 35% limit could never trigger. Cached once per symbol per day.
     if kite is not None and not is_index and not is_crude:
-        try:
-            spot_key = INDEX_MAP.get(symbol, f"NSE:{symbol}")
-            spot_quote = kite.quote([spot_key])[spot_key]
-            spot_token = spot_quote.get("instrument_token")
-            if spot_token:
-                # Fetch last 20 trading days of 5-min data (approximate)
-                from datetime import datetime as _dt, timedelta
-                end_dt = _dt.now()
-                start_dt = end_dt - timedelta(days=30)
-                hist = kite.historical_data(spot_token, start_dt, end_dt, "5minute")
-                if hist:
-                    df = pd.DataFrame(hist)
-                    df['returns'] = df['close'].pct_change()
-                    rv = df['returns'].std() * np.sqrt(288) * 100  # Annualized from 5-min
-                    if is_realized_volatility_too_high(rv):
-                        print(f"⚠️ SKIPPED {symbol}: Realized Vol {rv:.1f}% above 35% limit (erratic)")
-                        return None
-                    sl_data["realized_vol"] = round(rv, 1)
-        except Exception:
-            pass  # Non-blocking
+        rv = get_realized_vol(kite, symbol, spot_quotes)
+        if rv is not None:
+            sl_data["realized_vol"] = round(rv, 1)
+            if is_realized_volatility_too_high(rv):
+                print(f"⚠️ SKIPPED {symbol}: Realized Vol {rv:.1f}% above {rules.MAX_REALIZED_VOL_PCT:g}% limit (erratic)")
+                return None
 
     return {
         "symbol": symbol,
@@ -1103,6 +1149,7 @@ def resolve_option_candidate(
         "total_shares": total_shares,
         "capital_needed": capital_needed,
         "max_risk": max_risk_actual,
+        "gap_risk": gap_risk,
         "t1": t1,
         "t2": t2,
         "target_1": t1,
@@ -1170,25 +1217,37 @@ def resolve_all_candidates(
             except Exception:
                 pass
 
+    results_calendar = None
+    if is_btst:
+        results_calendar = rules.load_results_calendar(datetime.date.today(), _LOG_DIR)
+
     if is_btst and include_nifty:
-        # For BTST, check both BULLISH (CE) and BEARISH (PE) for NIFTY & SENSEX
-        # Use sentiment from news/movers if available, default to BULLISH
+        # Index BTST only rides a clear trend into the close, in that trend's direction.
+        # (Old code bought NIFTY/SENSEX CE with score 90 every day there was no index news.
+        #  Backtest 19-Dec-2026: requiring the trend cut BTST losses by ~Rs15.6k over 16 sessions.)
         for idx in ["NIFTY", "SENSEX"]:
-            # Check if we have sentiment data for this index in candidates_list
-            idx_sentiment = "BULLISH"  # default
-            idx_score = max(min_score, 90)
+            q = spot_quotes.get(INDEX_MAP[idx], {}) if isinstance(spot_quotes, dict) else {}
+            ohlc = q.get("ohlc", {}) if isinstance(q, dict) else {}
+            ltp, prev_close, day_open = float(q.get("last_price", 0) or 0), float(ohlc.get("close", 0) or 0), float(ohlc.get("open", 0) or 0)
+            trend = None
+            if ltp > 0 and prev_close > 0 and day_open > 0:
+                trend = rules.index_btst_direction((ltp - prev_close) / prev_close * 100, ltp, day_open)
+            if trend is None:
+                print(f"🛡️ Index Filter: Skipping {idx} BTST - no clear trend into the close.")
+                continue
+
+            idx_sentiment, idx_score = trend, max(min_score, 90)
             for item in candidates_list:
-                if isinstance(item, tuple) and len(item) >= 2:
-                    sym = item[0].upper()
-                    if sym == idx:
-                        sent = item[1].upper()
-                        if "BEARISH" in sent:
-                            idx_sentiment = "BEARISH"
-                        elif "BULLISH" in sent:
-                            idx_sentiment = "BULLISH"
-                        if len(item) >= 3:
-                            idx_score = int(item[2])
-                        break
+                if isinstance(item, tuple) and len(item) >= 2 and item[0].upper() == idx:
+                    news_dir = "BEARISH" if "BEARISH" in item[1].upper() else "BULLISH"
+                    if news_dir != trend:
+                        print(f"🛡️ Index Filter: Skipping {idx} BTST - news is {news_dir} but the index trend is {trend}.")
+                        idx_sentiment = None
+                    elif len(item) >= 3:
+                        idx_score = int(item[2])
+                    break
+            if idx_sentiment is None:
+                continue
 
             res = resolve_option_candidate(
                 kite, nfo_instruments, idx, idx_sentiment, is_btst=True, account_size=account_size, sentiment_score=idx_score, min_dte=min_dte, spot_quotes=spot_quotes
@@ -1211,12 +1270,16 @@ def resolve_all_candidates(
 
         if not sym:
             continue
+        if is_btst and str(sym).upper() in INDEX_MAP:
+            # Index BTST is decided above (trend-gated); never re-resolve it from the news list.
+            continue
 
         if kite is not None:
             time.sleep(0.35)
 
         cand = resolve_option_candidate(
-            kite, nfo_instruments, sym, sent, is_btst=is_btst, account_size=account_size, sentiment_score=score, meta=meta, min_dte=min_dte, spot_quotes=spot_quotes
+            kite, nfo_instruments, sym, sent, is_btst=is_btst, account_size=account_size, sentiment_score=score, meta=meta, min_dte=min_dte, spot_quotes=spot_quotes,
+            results_calendar=results_calendar,
         )
         if cand and cand["score"] >= min_score:
             results.append(cand)

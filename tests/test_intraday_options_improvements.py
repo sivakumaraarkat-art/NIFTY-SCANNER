@@ -36,9 +36,11 @@ def test_high_volatility_uses_observed_vix_or_explicit_extreme_iv():
 
 
 def test_realized_volatility_only_rejects_values_above_upper_limit():
+    # Limit is 60% annualised (properly scaled with sqrt(75 x 252)); low RV is never rejected.
     assert not is_realized_volatility_too_high(2.9)
     assert not is_realized_volatility_too_high(35.0)
-    assert is_realized_volatility_too_high(35.1)
+    assert not is_realized_volatility_too_high(60.0)
+    assert is_realized_volatility_too_high(60.1)
 
 
 def test_minimum_score_cannot_be_lowered_below_90():

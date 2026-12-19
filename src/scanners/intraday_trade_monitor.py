@@ -18,8 +18,10 @@ if str(ROOT) not in sys.path:
 
 try:
     from src.scanners.options_data_provider import get_kite_client
+    from src.scanners import strategy_rules as rules
 except ImportError:
     from options_data_provider import get_kite_client
+    import strategy_rules as rules  # type: ignore[no-redef]
 
 IST = ZoneInfo("Asia/Kolkata")
 LOG_DIR = Path(os.getenv("INTRADAY_LOG_DIR", "logs"))
@@ -99,6 +101,16 @@ def load_signals(day_str: str) -> dict[str, dict[str, Any]]:
     return signals
 
 
+def set_trade_pnl(trade: dict[str, Any], price: float) -> None:
+    """Gross P&L (kept in ``pnl`` for older reports) plus round-trip charges and ``net_pnl``."""
+    entry = float(trade.get("entry_price") or 0)
+    qty = int(trade.get("lots", 1) or 1) * int(trade.get("lot_size", 1) or 1)
+    trade["pnl"] = (price - entry) * qty
+    trade["pnl_pct"] = (price - entry) / entry * 100 if entry else 0.0
+    trade["charges"] = rules.option_round_trip_charges(entry, price, qty, rules.exchange_for_symbol(trade.get("option_symbol", "")))
+    trade["net_pnl"] = trade["pnl"] - trade["charges"]
+
+
 def as_ist(value: Any) -> datetime:
     dt = value if isinstance(value, datetime) else datetime.fromisoformat(str(value).replace("Z", "+00:00"))
     return dt.replace(tzinfo=IST) if dt.tzinfo is None else dt.astimezone(IST)
@@ -146,6 +158,7 @@ def observe_trades(state: dict[str, Any], signals: dict[str, dict[str, Any]], ki
                     valid.append((stamp, candle))
             trade["data_status"] = "minute_candles" if valid else "unavailable"
             hit_event = False
+            time_stop_checked = False
             for stamp, candle in sorted(valid, key=lambda item: item[0]):
                 high, low = float(candle["high"]), float(candle["low"])
                 t1, t2, sl = trade["t1"], trade["t2"], trade["stop_loss"]
@@ -153,6 +166,22 @@ def observe_trades(state: dict[str, Any], signals: dict[str, dict[str, Any]], ki
                 target2 = bool(t2 and high >= t2)
                 target1 = bool(t1 and high >= t1)
                 if not (stop or target1 or target2):
+                    # Time stop: once, at the first bar TIME_STOP_MINUTES after entry, exit at that
+                    # bar's close unless the trade is up TIME_STOP_MIN_GAIN_PCT (backtest: 90 min / +3%).
+                    if (not time_stop_checked and rules.TIME_STOP_MINUTES > 0
+                            and stamp >= start + timedelta(minutes=rules.TIME_STOP_MINUTES)):
+                        time_stop_checked = True
+                        bar_close = float(candle["close"])
+                        if rules.time_stop_due(start, stamp, bar_close, trade["entry_price"]):
+                            trade.update(status="CLOSED", close_reason="TIME_STOP", close_price=bar_close,
+                                         close_time=stamp.isoformat(), hit_time_source="minute_candle",
+                                         hit_time_precision="minute", observed_at=now.isoformat(),
+                                         data_status="time_stop")
+                            trade["target_reached_time"] = None
+                            set_trade_pnl(trade, bar_close)
+                            new_events += 1
+                            hit_event = True
+                            break
                     continue
                 if stop and (target1 or target2):
                     # Conservative risk management: if target & SL in same candle, take SL exit
@@ -162,9 +191,7 @@ def observe_trades(state: dict[str, Any], signals: dict[str, dict[str, Any]], ki
                                  hit_time_precision="minute", observed_at=now.isoformat(),
                                  data_status="ambiguous_resolved_conservative_sl")
                     trade["target_reached_time"] = None
-                    entry = trade["entry_price"]
-                    trade["pnl"] = (price - entry) * trade["lots"] * trade["lot_size"]
-                    trade["pnl_pct"] = (price - entry) / entry * 100 if entry else 0.0
+                    set_trade_pnl(trade, price)
                     new_events += 1
                     hit_event = True
                     break
@@ -173,9 +200,7 @@ def observe_trades(state: dict[str, Any], signals: dict[str, dict[str, Any]], ki
                              close_time=stamp.isoformat(), hit_time_source="minute_candle",
                              hit_time_precision="minute", observed_at=now.isoformat())
                 trade["target_reached_time"] = stamp.isoformat() if not stop else None
-                entry = trade["entry_price"]
-                trade["pnl"] = (price - entry) * trade["lots"] * trade["lot_size"]
-                trade["pnl_pct"] = (price - entry) / entry * 100 if entry else 0.0
+                set_trade_pnl(trade, price)
                 new_events += 1
                 hit_event = True
                 break
@@ -205,9 +230,7 @@ def observe_trades(state: dict[str, Any], signals: dict[str, dict[str, Any]], ki
                         data_status="eod_squared_off",
                     )
                     trade["target_reached_time"] = None
-                    entry = trade["entry_price"]
-                    trade["pnl"] = (close_price - entry) * trade["lots"] * trade["lot_size"]
-                    trade["pnl_pct"] = (close_price - entry) / entry * 100 if entry else 0.0
+                    set_trade_pnl(trade, close_price)
                     new_events += 1
         except Exception as exc:
             trade["data_status"] = "unavailable"

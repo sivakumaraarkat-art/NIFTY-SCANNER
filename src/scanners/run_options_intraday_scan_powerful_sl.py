@@ -72,6 +72,11 @@ except ImportError:
         get_india_vix,
     )
 
+try:
+    from src.scanners import strategy_rules as rules
+except ImportError:
+    import strategy_rules as rules  # type: ignore[no-redef]
+
 
 # ──────────────────────────────────────────────────────────────
 # 1. WEEKEND & HOLIDAY GUARD
@@ -949,6 +954,14 @@ def main():
     print(f"   • Stop Losses Hit Today:       {stats['sl_hits']} / {max_allowed_sl} Max Before Circuit Breaker")
 
     if not args.force:
+        # Entry cutoff: backtest 19-Dec-2026 (559 trades) - entries from 13:00 lost money
+        # (Dec: 0/8 wins); cutting them lifted net from Rs70k to Rs130k and halved drawdown.
+        if not rules.intraday_entry_allowed(now_time):
+            print(f"\n⏹️ [ENTRY CUTOFF] No new intraday entries at or after "
+                  f"{rules.INTRADAY_ENTRY_CUTOFF.strftime('%H:%M')} IST. Open trades are still monitored.\n")
+            save_execution_log(args, [])
+            return
+
         if stats["sl_hits"] >= max_allowed_sl:
             print(f"\n🛑 [DAILY CIRCUIT BREAKER ACTIVE]")
             print(f"   {stats['sl_hits']} Stop Losses have hit today (Circuit limit: {max_allowed_sl}).")

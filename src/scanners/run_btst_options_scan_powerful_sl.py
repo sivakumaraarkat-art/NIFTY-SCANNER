@@ -336,7 +336,7 @@ def print_btst_results(stock_candidates: list[dict], index_candidates: list[dict
         t1_p = ((c["t1"] - c["ltp"]) / c["ltp"] * 100) if c["ltp"] > 0 else 0.0
         t2_p = ((c["t2"] - c["ltp"]) / c["ltp"] * 100) if c["ltp"] > 0 else 0.0
         print(f"   Targets: T1: ₹{c['t1']:.2f} (+{t1_p:.1f}%) | T2: ₹{c['t2']:.2f} (+{t2_p:.1f}%)")
-        print(f"   Sizing: {c.get('recommended_qty', 1)} lots ({c.get('lot_size', 1)}/lot) | Capital: ₹{c.get('capital_needed', 0):,.2f} | Max Risk: ₹{c.get('max_risk', 0):,.2f}")
+        print(f"   Sizing: {c.get('recommended_qty', 1)} lots ({c.get('lot_size', 1)}/lot) | Capital: ₹{c.get('capital_needed', 0):,.2f} | Max Risk: ₹{c.get('max_risk', 0):,.2f} | Gap Risk (40% open): ₹{(c.get('gap_risk') or 0):,.2f}")
         spread = c.get('spread_pct', 0)
         liq_verdict = "EXCELLENT (<2.5%)" if spread <= 2.5 else ("GOOD (<5%)" if spread <= 5.0 else "FAIR")
         print(f"   Greeks: Delta: {c['delta']:+.2f} | Theta: {c['theta']:.2f}/day | IV: {c['iv']:.1f}% | Spread: {spread:.1f}% [{liq_verdict}]")
@@ -358,7 +358,7 @@ def print_btst_results(stock_candidates: list[dict], index_candidates: list[dict
             t1_p = ((c["t1"] - c["ltp"]) / c["ltp"] * 100) if c["ltp"] > 0 else 0.0
             t2_p = ((c["t2"] - c["ltp"]) / c["ltp"] * 100) if c["ltp"] > 0 else 0.0
             print(f"   Targets: T1: ₹{c['t1']:.2f} (+{t1_p:.1f}%) | T2: ₹{c['t2']:.2f} (+{t2_p:.1f}%)")
-            print(f"   Sizing: {c.get('recommended_qty', 1)} lots ({c.get('lot_size', 1)}/lot) | Capital: ₹{c.get('capital_needed', 0):,.2f} | Max Risk: ₹{c.get('max_risk', 0):,.2f}")
+            print(f"   Sizing: {c.get('recommended_qty', 1)} lots ({c.get('lot_size', 1)}/lot) | Capital: ₹{c.get('capital_needed', 0):,.2f} | Max Risk: ₹{c.get('max_risk', 0):,.2f} | Gap Risk (40% open): ₹{(c.get('gap_risk') or 0):,.2f}")
             print(f"   Greeks: Delta: {c['delta']:.2f} | Theta: {c['theta']:.2f}/day | IV: {c['iv']:.1f}%")
             all_results.append(c)
 
@@ -562,27 +562,8 @@ def main():
         if c['symbol'] in INDEX_SYMBOLS and passes_theta_filter(c['theta'], c['ltp'])
     ]
 
-    # Guarantee 2 strikes for BTST: If fewer than 2 qualify at min_score, fallback to top candidates
-    if len(stock_candidates) + len(index_candidates) < 2 and candidates_input:
-        print(f"[*] Quality-preserving fallback: only {len(stock_candidates) + len(index_candidates)} candidates qualified at score >={args.min_score}; considering a lower score threshold, while retaining all live contract and theta filters...")
-        fallback_resolved = resolve_all_candidates(
-            candidates_input,
-            is_btst=True,
-            include_nifty=args.include_nifty,
-            account_size=args.account_size,
-            min_score=max(50, args.min_score - 10),
-            min_dte=3,
-        )
-        existing_keys = {c.get("option_symbol") for c in stock_candidates + index_candidates}
-        for c in fallback_resolved:
-            if c.get("option_symbol") not in existing_keys and passes_theta_filter(c.get("theta", 0), c.get("ltp", 0)):
-                if c["symbol"] not in INDEX_SYMBOLS:
-                    stock_candidates.append(c)
-                else:
-                    index_candidates.append(c)
-                existing_keys.add(c.get("option_symbol"))
-            if len(stock_candidates) + len(index_candidates) >= 2:
-                break
+    # No forced fallback: on days when fewer contracts clear the bar, BTST takes fewer (or no) trades.
+    # (The old 'guarantee 2 strikes' path re-ran the scan 10 points lower, adding weak overnight risk.)
 
     if not stock_candidates and not index_candidates:
         print("\n⚠️ No qualified BTST candidates found matching score and theta criteria.")
@@ -620,7 +601,7 @@ def main():
 Summary:
   • Selected/alerted: {len(all_results)} (Qualified pool: {len(stock_candidates)} stocks, {len(index_candidates)} indices)
   • SL Strategy: Powerful 4-Layer (BTST Theta-optimized)
-  • Risk method: 1% of account per trade (Lot-aware)
+  • Risk method: 1% of account per trade, sized on a 40% overnight gap (Lot-aware)
   • Expected execution: 3:00 PM - 3:25 PM IST
     """)
 
