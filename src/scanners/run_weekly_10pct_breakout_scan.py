@@ -37,6 +37,9 @@ if sys.platform == "win32":
         pass
 
 ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from telegram_alerts import tg_ui as ui  # noqa: E402
 load_dotenv(ROOT / ".env")
 
 
@@ -212,58 +215,32 @@ def run_breakout_scan(kite, max_results=5):
 def format_telegram_alert(candidates):
     if not candidates:
         return None
-
-    date_str = datetime.datetime.now().strftime("%d-%b-%Y %H:%M")
-    lines = [
-        f"🚀 <b>WEEKLY 10%+ BREAKOUT SCANNER</b>",
-        f"📅 <i>{date_str} IST | Monday High-Velocity Launchpad</i>",
-        f"──────────────────────────",
-        f"<i>Screened for Daily ATR ≥3.2%, Coiled Base ≤3.8%, Tight Risk ≤3.5%, and Min +10% Target in 5 Days:</i>\n"
-    ]
-
+    cards = []
     for i, c in enumerate(candidates, 1):
-        lines.append(
-            f"<b>{i}. {c['symbol']}</b> (CMP: ₹{c['ltp']:.2f} | {c['day_chg']:+0.2f}%)\n"
-            f"   • 📈 Daily ATR: <b>{c['atr_pct']}%</b> | 5D Base: <b>{c['range_5d']}%</b>\n"
-            f"   • 🛒 Ideal Entry: <b>₹{c['entry_low']:.1f} – ₹{c['entry_high']:.1f}</b>\n"
-            f"   • 🛑 Stop Loss: <b>₹{c['sl']:.1f}</b> (Risk: -{c['risk_pct']}%)\n"
-            f"   • 🎯 Target 1: <b>₹{c['t10']:.1f} (+10.0%)</b>\n"
-            f"   • 🚀 Target 2: <b>₹{c['t15']:.1f} (+15.0%)</b>\n"
-            f"   • ⚖️ Risk-to-Reward: <b>1 : {c['rr']}</b>\n"
-        )
-
-    lines.append("──────────────────────────")
-    lines.append("💡 <i>Strategy: Buy inside entry zone. Bank 50% at Target 1, trail SL to cost. Hold 3–7 days.</i>")
-    return "\n".join(lines)
+        levels = ui.table([("Buy zone", f"₹{c['entry_low']:,.1f}–{c['entry_high']:,.1f}", ""),
+                           ("Stop", f"₹{c['sl']:,.1f}", f"-{c['risk_pct']}%"),
+                           ("Target 1", f"₹{c['t10']:,.1f}", "+10%"),
+                           ("Target 2", f"₹{c['t15']:,.1f}", "+15%")], "lrr")
+        cards.append(ui.join(
+            f"🚀 <b>{i} · {ui.esc(c['symbol'])}</b>  <code>₹{c['ltp']:,.2f}</code> {float(c['day_chg']):+.1f}%",
+            ui.note(f"ATR {c['atr_pct']}% · 5-day base {c['range_5d']}% · reward 1:{c['rr']}"),
+            levels))
+    head = ui.header("🚀", "Weekly 10% breakout",
+                     f"{ui.now_ist().strftime('%a %d %b')} · {ui.plural(len(candidates), 'setup')}")
+    return ui.scan_message(
+        ui.join(head, ui.note("Filter: daily ATR ≥ 3.2%, 5-day base ≤ 3.8%, risk ≤ 3.5%, +10% target in 5 days.")),
+        cards,
+        [ui.note("Plan: buy inside the zone, book 50% at T1, move the stop to cost, hold 3–7 days."),
+         ui.footer("signals only, not advice")])
 
 
 def send_telegram(message):
     token = os.getenv("PORTFOLIO_TELEGRAM_BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
     chat_id = os.getenv("PORTFOLIO_TELEGRAM_CHAT_ID") or os.getenv("TELEGRAM_CHAT_ID")
-
-    if not token or not chat_id:
-        print("⚠️ Telegram token or chat_id not configured in .env.")
-        return False
-
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
-    payload = {
-        "chat_id": chat_id,
-        "text": message,
-        "parse_mode": "HTML",
-        "disable_web_page_preview": True,
-    }
-    try:
-        r = requests.post(url, json=payload, timeout=10)
-        res = r.json()
-        if res.get("ok"):
-            print("✓ Telegram alert dispatched successfully!")
-            return True
-        else:
-            print(f"⚠️ Telegram API response: {res}")
-            return False
-    except Exception as e:
-        print(f"❌ Telegram send error: {e}")
-        return False
+    ok = ui.send(token, chat_id, message)
+    if ok:
+        print("✓ Telegram alert dispatched successfully!")
+    return ok
 
 
 def main():

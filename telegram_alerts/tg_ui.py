@@ -39,11 +39,24 @@ def now_ist() -> datetime:
     return datetime.now(IST)
 
 
+def indian(v: float, decimals: int = 0) -> str:
+    """Indian digit grouping: 1234567.5 -> '12,34,567.50' (decimals=2)."""
+    whole, _, frac = f"{abs(v):.{decimals}f}".partition(".")
+    if len(whole) > 3:
+        head, tail = whole[:-3], whole[-3:]
+        groups = []
+        while len(head) > 2:
+            groups.insert(0, head[-2:])
+            head = head[:-2]
+        whole = ",".join([head] + groups + [tail]) if head else ",".join(groups + [tail])
+    return whole + (f".{frac}" if frac else "")
+
+
 def rupees(v: Optional[float], decimals: int = 2, signed: bool = False) -> str:
     if v is None:
         return "—"
     sign = ("+" if v > 0 else "-" if v < 0 else "") if signed else ("-" if v < 0 else "")
-    return f"{sign}₹{abs(v):,.{decimals}f}"
+    return f"{sign}₹{indian(v, decimals)}"
 
 
 def pct(v: Optional[float], decimals: int = 1) -> str:
@@ -218,7 +231,7 @@ def signed(v: Optional[float], decimals: int = 0) -> str:
     """Compact signed number for tables (no ₹, the column header carries it)."""
     if v is None:
         return "—"
-    return f"{v:+,.{decimals}f}"
+    return ("+" if v > 0 else "-" if v < 0 else "") + indian(v, decimals)
 
 
 def trade_line(result: Optional[float], contract: str, status: str, amount: Optional[float]) -> str:
@@ -226,3 +239,61 @@ def trade_line(result: Optional[float], contract: str, status: str, amount: Opti
     🟢 BANKINDIA 125CE · T1 10:42 · +₹13,847"""
     return (f"{tone(result)} <b>{esc(short_contract(contract))}</b> · {esc(status)}"
             f" · <code>{rupees(amount, 0, signed=True)}</code>")
+
+
+def option_card(title: str, dot: str, facts: Sequence[str], entry: float, sl: float, t1: float,
+                t2: Optional[float], sizing: Sequence[tuple], extra: Sequence[str] = ()) -> str:
+    """Standard trade card used by every option alert."""
+    return join(f"{dot} <b>{esc(title)}</b>",
+                note(" · ".join(str(f) for f in facts if f)) if facts else "",
+                levels_table(entry, sl, t1, t2),
+                kv(sizing) if sizing else "",
+                *extra)
+
+
+def banner(text: str) -> str:
+    """Loud one-line warning (synthetic data, failures)."""
+    return f"⚠️ <b>{esc(text)}</b>"
+
+
+def scan_message(head: str, cards: Sequence[str], closing: Sequence[str] = ()) -> str:
+    """Header, cards separated by thin rules, closing notes, footer."""
+    # Cards are separated by a blank line so split_message() can cut between cards, never inside a <pre>.
+    return join(head, RULE, f"\n\n{THIN}\n".join(cards), RULE, *closing)
+
+
+_EMOJI = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u200d]+")
+
+
+def plain(text) -> str:
+    """Drop emoji and tidy spaces: for reasons/tags shown inside a calm card."""
+    return re.sub(r"\s{2,}", " ", _EMOJI.sub("", str(text)).replace("_", " ")).strip(" •-")
+
+
+def plural(n: int, word: str) -> str:
+    return f"{n} {word}{'' if n == 1 else 's'}"
+
+
+def send_document(token: Optional[str], chat_id, path, caption: str = "", *, retries: int = 3) -> bool:
+    """Upload a file (Excel/PDF report). Same retry and redaction rules as send()."""
+    import os
+    if not token or not chat_id:
+        print("⚠️ Telegram credentials missing; document not sent.")
+        return False
+    url = f"https://api.telegram.org/bot{token}/sendDocument"
+    for attempt in range(retries):
+        try:
+            with open(path, "rb") as fh:
+                r = requests.post(url, data={"chat_id": chat_id, "caption": caption[:1000], "parse_mode": "HTML"},
+                                  files={"document": (os.path.basename(str(path)), fh)}, timeout=60)
+            if r.status_code == 200 and r.json().get("ok"):
+                return True
+            if r.status_code == 429 or r.status_code >= 500:
+                time.sleep(3 * (attempt + 1))
+                continue
+            print(f"⚠️ Telegram rejected document ({r.status_code}): {_redact(r.text[:160])}")
+            return False
+        except (requests.RequestException, OSError) as exc:
+            print(f"⚠️ Telegram document attempt {attempt + 1}/{retries} failed: {type(exc).__name__}")
+            time.sleep(3 * (attempt + 1))
+    return False

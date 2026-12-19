@@ -22,7 +22,6 @@ import os
 import argparse
 import json
 import datetime
-import requests
 from pathlib import Path
 from dotenv import load_dotenv
 
@@ -36,6 +35,9 @@ if sys.platform == "win32":
 
 ROOT = Path(__file__).resolve().parents[2]
 load_dotenv(ROOT / ".env")
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from telegram_alerts import tg_ui as ui  # noqa: E402
 
 STATE_FILE = ROOT / "database" / "gtt_sentinel_state.json"
 
@@ -114,22 +116,36 @@ def save_state(state):
 def send_telegram(message):
     token = os.getenv("PORTFOLIO_TELEGRAM_BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN")
     chat_id = os.getenv("PORTFOLIO_TELEGRAM_CHAT_ID") or os.getenv("TELEGRAM_CHAT_ID")
+    return ui.send(token, chat_id, message)
 
-    if not token or not chat_id:
-        return False
 
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
-    payload = {
-        "chat_id": chat_id,
-        "text": message,
-        "parse_mode": "HTML",
-        "disable_web_page_preview": True,
-    }
-    try:
-        r = requests.post(url, json=payload, timeout=10)
-        return r.json().get("ok", False)
-    except Exception:
-        return False
+def _p(x, base):
+    return f"{(x - base) / base * 100:+.1f}%" if base else ""
+
+
+def render_oco_attached(sym, exchange, qty, avg, product, sl, target, t2, gid, hero_zero):
+    rows = [("Stop", f"₹{sl:,.2f}", _p(sl, avg)), ("Target", f"₹{target:,.2f}", _p(target, avg))]
+    if hero_zero and t2:
+        rows.append(("Watch (4×)", f"₹{t2:,.2f}", _p(t2, avg)))
+    return ui.join(
+        ui.header("🛡️", f"Filled & protected · {ui.short_contract(sym)}",
+                  f"{qty} @ ₹{avg:,.2f} · {product} · {exchange}"),
+        ui.RULE,
+        ui.table(rows, "lrr"),
+        ui.kv([("OCO GTT", f"#{gid}"), ("Loss at stop", ui.rupees((avg - sl) * qty, 0))]),
+        ui.note("Stop and target sit on Zerodha as one OCO GTT: whichever hits first cancels the other."
+                + (" The 4× level is only tracked, not an order." if hero_zero else "")),
+        ui.footer())
+
+
+def render_oco_failed(sym, qty, avg, sl, target, error):
+    return ui.join(
+        ui.header("🚨", f"UNPROTECTED · {ui.short_contract(sym)}", f"{qty} @ ₹{avg:,.2f} has no stop on Zerodha"),
+        ui.RULE,
+        ui.kv([("Wanted stop", f"₹{sl:,.2f}"), ("Wanted target", f"₹{target:,.2f}")]),
+        f"<code>{ui.esc(ui._redact(error))[:300]}</code>",
+        ui.banner("Place the stop by hand now."),
+        ui.footer())
 
 
 def check_and_attach_oco(kite, verbose=False):
@@ -268,40 +284,10 @@ def check_and_attach_oco(kite, verbose=False):
             save_state(state)
 
             # Send Telegram Alert
-            if is_hero_zero:
-                msg = (
-                    f"🎉 <b>HERO ZERO GTT FILLED & 2-LEG OCO ATTACHED</b>\n"
-                    f"──────────────────────────\n"
-                    f"📦 <b>Symbol:</b> {sym} ({exchange})\n"
-                    f"• <b>Filled Qty:</b> {qty} shares @ ₹{avg_price:.2f}\n"
-                    f"• <b>Product:</b> {product}\n"
-                    f"──────────────────────────\n"
-                    f"🛡️ <b>2-LEG OCO PROTECTION ACTIVE:</b>\n"
-                    f"• 🛑 <b>Stop Loss:</b> ₹{sl:.2f} ({((sl-avg_price)/avg_price*100):+.1f}%)\n"
-                    f"• 🥇 <b>Target 1 (2x):</b> ₹{target:.2f} ({((target-avg_price)/avg_price*100):+.1f}%)\n"
-                    f"• 🚀 <b>Target 2 (4x):</b> ₹{t2:.2f} ({((t2-avg_price)/avg_price*100):+.1f}%) <i>(track tier)</i>\n"
-                    f"• 🆔 <b>GTT ID:</b>   #{gid}\n"
-                    f"──────────────────────────\n"
-                    f"✅ <i>Your position is protected on Zerodha exchange servers!</i>"
-                )
-            else:
-                msg = (
-                    f"🎉 <b>GTT BUY FILLED & OCO ATTACHED</b>\n"
-                    f"──────────────────────────\n"
-                    f"📦 <b>Stock:</b> {sym} ({exchange})\n"
-                    f"• <b>Filled Qty:</b> {qty} shares @ ₹{avg_price:.2f}\n"
-                    f"• <b>Product:</b> {product} Delivery\n"
-                    f"──────────────────────────\n"
-                    f"🛡️ <b>OCO PROTECTION ACTIVE:</b>\n"
-                    f"• 🛑 <b>Stop Loss:</b> ₹{sl:.2f} ({((sl-avg_price)/avg_price*100):+.1f}%)\n"
-                    f"• 🎯 <b>Target 1:</b>  ₹{target:.2f} ({((target-avg_price)/avg_price*100):+.1f}%)\n"
-                    f"• 🆔 <b>GTT ID:</b>   #{gid}\n"
-                    f"──────────────────────────\n"
-                    f"✅ <i>Your position is 100% protected on Zerodha exchange servers!</i>"
-                )
-            send_telegram(msg)
+            send_telegram(render_oco_attached(sym, exchange, qty, avg_price, product, sl, target, t2, gid, is_hero_zero))
         except Exception as ex:
-            print(f"❌ Failed to attach OCO GTT for {sym}: {ex}")
+            print(f"❌ Failed to attach OCO GTT for {sym}: {ui._redact(ex)}")
+            send_telegram(render_oco_failed(sym, qty, avg_price, sl, target, ex))
 
 
 def main():

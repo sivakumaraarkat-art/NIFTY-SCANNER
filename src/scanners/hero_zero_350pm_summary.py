@@ -34,6 +34,12 @@ from typing import Dict, List, Any, Optional
 from html import escape as html_escape
 from dotenv import load_dotenv
 
+_ROOT = Path(__file__).resolve().parents[2]
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+from telegram_alerts import tg_ui as ui  # noqa: E402
+from telegram_alerts import hero_zero_cards as hz_cards  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -74,30 +80,10 @@ def tg_points(val: Any, signed: bool = False) -> str:
 
 
 def _send_telegram_payload(token: str, chat_id: str, text: str, bot_name: str = "Bot") -> bool:
-    if not token or not chat_id:
-        return False
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
-    payload = {
-        "chat_id": chat_id,
-        "text": text,
-        "parse_mode": "HTML",
-        "disable_web_page_preview": True,
-    }
-    for attempt in range(1, 4):
-        try:
-            r = requests.post(url, json=payload, timeout=12)
-            r.raise_for_status()
-            res = r.json()
-            if isinstance(res, dict) and res.get("ok"):
-                print(f"✅ Summary alert delivered via {bot_name}")
-                return True
-        except Exception as e:
-            if attempt < 3:
-                time.sleep(1.0)
-                continue
-            print(f"❌ [Telegram {bot_name}] Error: {e}")
-            return False
-    return False
+    ok = ui.send(token, chat_id, text)
+    if ok:
+        print(f"✅ Summary alert delivered via {bot_name}")
+    return ok
 
 
 def _send_hero_zero_tg(text: str) -> bool:
@@ -414,86 +400,8 @@ def send_hero_zero_summary_telegram(
     if scan_dt is None:
         scan_dt = datetime.now()
 
-    today_str = scan_dt.strftime("%d-%b-%Y (%A)")
-    tot_capital = sum(e["capital"] for e in evaluations)
-    tot_pnl = sum(e["pnl"] for e in evaluations)
-    net_roi_pct = round((tot_pnl / tot_capital) * 100.0, 1) if tot_capital > 0 else 0.0
-    multibaggers = sum(1 for e in evaluations if e["t2_hit"])
-    t1_wins = sum(1 for e in evaluations if e["t1_hit"])
-
-    pnl_sign = "+" if tot_pnl >= 0 else ""
-    pnl_icon = "🟢 🏆" if tot_pnl >= 0 else "🔴 ⚠️"
-
-    hdr = (
-        f"🏁 <b>STAGE 10 — {symbol_name} HERO-ZERO 3:50 PM AUDIT</b> 🏁\n"
-        f"{DIVIDER}\n"
-        f"📅 <b>Expiry:</b>  {tg_code(today_str)}\n"
-        f"🕒 <b>Session:</b> {tg_code('03:50 PM Final Settlement Audit')}\n"
-        f"📊 <b>Summary:</b> {tg_code(f'{len(evaluations)} Setups | {multibaggers} Multibagger(s)')}\n"
-        f"💰 <b>Net PnL:</b> {tg_code(f'{pnl_sign}{tg_money(tot_pnl)} ({net_roi_pct:+.1f}%)')}\n"
-        f"🤖 <b>Bot:</b>     {tg_code('@Nifty_stage10_paper_bot')}\n"
-        f"{DIVIDER}\n"
-        "<i>Minute-by-minute execution & payoff audit:</i>"
-    )
-    _send_hero_zero_tg(hdr)
-    time.sleep(0.3)
-
-    for i, e in enumerate(evaluations, 1):
-        opt_type = e["option_type"]
-        icon = "🏛️ 🟢" if opt_type == "CE" else "🏛️ 🔴"
-        strike = int(e["strike"])
-        sym = e["symbol"]
-        opt_sym = e["option_symbol"]
-        entry = e["entry_price"]
-        peak = e["peak_high"]
-        settle = e["settlement_price"]
-        t1 = e["t1"]
-        t2 = e["t2"]
-        sl = e["sl"]
-        t1_status = f"✅ HIT @ {e['t1_time']}" if e["t1_hit"] else "❌ Not Hit"
-        t2_status = f"🚀 MULTIBAGGER @ {e['t2_time']}" if e["t2_hit"] else "❌ Not Hit"
-        sl_status = f"🛑 HIT @ {e['sl_time']}" if e["sl_hit"] else "🛡️ Protected"
-        pnl_val = e["pnl"]
-        pnl_tag = f"{pnl_val:+.2f}"
-        pnl_cls = "🟢" if pnl_val >= 0 else "🔴"
-        pos_str = f"{e['recommended_qty']} lots ({e['total_shares']} qty)"
-
-        lines = [
-            f"{icon} <b>#{i} {sym} {strike} {opt_type} — {e['status_icon']}</b>",
-            f"{DIVIDER}",
-            f"🏷️ <b>Contract:</b>     {tg_code(opt_sym)}",
-            f"🎯 <b>Status:</b>       <b>{html_escape(e['outcome'])}</b>",
-            "",
-            "📊 <b>PRICE & TARGET AUDIT</b>",
-            f"├─ 🟢 <b>Entry (3:10 PM):</b>  {tg_code(tg_money(entry))}",
-            f"├─ 🚀 <b>Peak High:</b>        {tg_code(tg_money(peak))} (<b>{e['max_gain_pct']:+.1f}%</b>)",
-            f"├─ 🥇 <b>Target 1 (+100%):</b> {tg_code(tg_money(t1))} ({t1_status})",
-            f"├─ 🌟 <b>Target 2 (+300%):</b> {tg_code(tg_money(t2))} ({t2_status})",
-            f"├─ 🛑 <b>Stop Loss (50%):</b>  {tg_code(tg_money(sl))} ({sl_status})",
-            f"└─ 🏁 <b>3:30 PM Settle:</b>   {tg_code(tg_money(settle))}",
-            "",
-            "💰 <b>PAYOFF & RETURN</b>",
-            f"├─ 🏷️ <b>Position:</b>   {tg_code(pos_str)}",
-            f"├─ 💵 <b>Capital:</b>    {tg_code(tg_money(e['capital']))}",
-            f"└─ {pnl_cls} <b>Trade PnL:</b>  <b>{tg_money(pnl_val)} ({e['pnl_pct']:+.1f}%)</b>",
-            f"{DIVIDER}",
-        ]
-        _send_hero_zero_tg("\n".join(lines))
-        time.sleep(0.3)
-
-    # Final wrap-up scorecard
-    footer = [
-        f"{pnl_icon} <b>FINAL HERO-ZERO SESSION SCORECARD</b>",
-        f"{DIVIDER}",
-        f"💵 <b>Total Capital Deployed:</b> {tg_code(tg_money(tot_capital))}",
-        f"🏆 <b>Session Net Profit/Loss:</b> <b>{pnl_sign}{tg_money(tot_pnl)}</b>",
-        f"📈 <b>Overall Net ROI:</b>        <b>{net_roi_pct:+.1f}%</b>",
-        f"🎯 <b>Target Hit Rate:</b>        {tg_code(f'{t1_wins}/{len(evaluations)} T1 Hit | {multibaggers}/{len(evaluations)} Multibaggers')}",
-        f"{DIVIDER}",
-        "✨ <i>Stage 10 V14.7 Hero-Zero Risk Management verified. Zero overnight risk!</i>",
-    ]
-    _send_hero_zero_tg("\n".join(footer))
-    return True
+    ok = _send_hero_zero_tg(hz_cards.render_summary(symbol_name, evaluations, scan_dt.strftime("%a %d %b %Y")))
+    return ok
 
 
 def main():

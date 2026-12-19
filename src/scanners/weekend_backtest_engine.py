@@ -529,98 +529,46 @@ def generate_telegram_report(period_start: datetime, period_end: datetime,
     total_capital = sum(t.get("capital_needed", 0) for t in all_trades)
     win_rate = (len(wins) / len(all_trades) * 100) if all_trades else 0
 
-    DIVIDER = "──────────────────────"
+    from telegram_alerts import tg_ui as ui
 
-    def safe_pct(wins_list, total):
-        return f"{(len(wins_list)/total*100):.1f}" if total > 0 else "0.0"
+    def block(name, trades):
+        w = [t for t in trades if t["pnl"] > 0]
+        l = [t for t in trades if t["pnl"] < 0]
+        pnl = sum(t["pnl"] for t in trades)
+        return ui.join(f"<b>{name}</b>", ui.kv([
+            ("Net P&L", ui.rupees(pnl, 0, signed=True)),
+            ("Trades", f"{len(trades)}  win {len(w) / len(trades) * 100:.0f}%" if trades else "0"),
+            ("Avg win", ui.rupees(float(np.mean([t["pnl"] for t in w])), 0) if w else "—"),
+            ("Avg loss", ui.rupees(float(np.mean([t["pnl"] for t in l])), 0) if l else "—"),
+        ]))
 
-    def avg_pnl(trades_list):
-        return f"₹{np.mean([t['pnl'] for t in trades_list]):,.0f}" if trades_list else "N/A"
+    sens = [("Score", "Trades", "Win", "P&L ₹")]
+    for thresh, st in sorted(threshold_results.items()):
+        sens.append((f"≥{thresh}" + (" *" if thresh in (86, 90) else ""), st.get("trades", 0),
+                     f"{float(st.get('win_rate', 0)):.0f}%", ui.signed(float(st.get("net_pnl", 0)))))
 
-    lines = [
-        f"📊 <b>WEEKEND BACKTEST REPORT</b>",
-        f"{DIVIDER}",
-        f"📅 <b>Period:</b> {period_start.strftime('%d-%b')} to {period_end.strftime('%d-%b-%Y')}",
-        f"🔧 <b>Config:</b> Intraday≥90, BTST≥86",
-        f"{DIVIDER}",
-        f"📈 <b>INTRADAY (Min-Score 90)</b>",
-    ]
-
-    intraday_wins = [t for t in intraday_trades if t["pnl"] > 0]
-    intraday_losses = [t for t in intraday_trades if t["pnl"] < 0]
-    intraday_pnl = sum(t["pnl"] for t in intraday_trades)
-
-    lines.extend([
-        f"   Trades: {len(intraday_trades)} | Wins: {len(intraday_wins)} ({safe_pct(intraday_wins, len(intraday_trades))}% WR)",
-        f"   Net P&L: {'+' if intraday_pnl>=0 else ''}₹{intraday_pnl:,.0f}",
-        f"   Avg Win: {avg_pnl([t for t in intraday_trades if t['pnl'] > 0])}",
-        f"   Avg Loss: {avg_pnl([t for t in intraday_trades if t['pnl'] < 0])}",
-        f"{DIVIDER}",
-        f"🌙 <b>BTST (Min-Score 86)</b>",
-    ])
-
-    btst_wins = [t for t in btst_trades if t["pnl"] > 0]
-    btst_losses = [t for t in btst_trades if t["pnl"] < 0]
-    btst_pnl = sum(t["pnl"] for t in btst_trades)
-
-    lines.extend([
-        f"   Trades: {len(btst_trades)} | Wins: {len([t for t in btst_trades if t['pnl'] > 0])} ({safe_pct([t for t in btst_trades if t['pnl'] > 0], len(btst_trades))}% WR)",
-        f"   Net P&L: {'+' if sum(t['pnl'] for t in btst_trades)>=0 else ''}₹{sum(t['pnl'] for t in btst_trades):,.0f}",
-        f"   Avg Win: {avg_pnl([t for t in btst_trades if t['pnl'] > 0])}",
-        f"   Avg Loss: {avg_pnl([t for t in btst_trades if t['pnl'] < 0])}",
-        f"{DIVIDER}",
-        f"📊 <b>COMBINED</b>",
-    ])
-
-    all_trades = intraday_trades + btst_trades
-    total_pnl = sum(t["pnl"] for t in all_trades)
-    total_capital = sum(t.get("capital_needed", 0) for t in all_trades)
-
-    lines.extend([
-        f"   Total Trades: {len(all_trades)} | Win Rate: {win_rate:.1f}%",
-        f"   Total Capital: ₹{total_capital:,.0f}",
-        f"   Net P&L: <b>{'+' if total_pnl>=0 else ''}₹{total_pnl:,.0f}</b> ({total_pnl/total_capital*100:+.1f}%)" if total_capital else "   Net P&L: N/A",
-        f"{DIVIDER}",
-        f"🔍 <b>THRESHOLD SENSITIVITY:</b>",
-    ])
-
-    for thresh, stats in sorted(threshold_results.items()):
-        tag = " ✅ CURRENT" if thresh in [86, 90] else ""
-        return_pct = stats.get('return_pct', 0)
-        net_pnl = stats.get('net_pnl', 0)
-        win_rate = stats.get('win_rate', 0)
-        trades = stats.get('trades', 0)
-        lines.append(
-            f"   Score≥{thresh}: {trades} trades | {win_rate}% WR | "
-            f"P&L: {'+' if net_pnl>=0 else ''}₹{net_pnl:,.0f} | "
-            f"Return: {return_pct:+.1f}%{tag}"
-        )
-
-    # Add flags
-    lines.append(f"{DIVIDER}")
-    lines.append(f"⚠️ <b>FLAGS:</b>")
-
-    # Symbols with poor performance
     symbol_stats = {}
     for t in all_trades:
-        sym = t.get("symbol", "")
-        if sym not in symbol_stats:
-            symbol_stats[sym] = {"trades": 0, "wins": 0, "pnl": 0}
-        symbol_stats[sym]["trades"] += 1
-        if t["pnl"] > 0:
-            symbol_stats[sym]["wins"] += 1
-        symbol_stats[sym]["pnl"] += t["pnl"]
+        st = symbol_stats.setdefault(t.get("symbol", ""), {"trades": 0, "wins": 0, "pnl": 0.0})
+        st["trades"] += 1
+        st["wins"] += t["pnl"] > 0
+        st["pnl"] += t["pnl"]
+    flags = []
+    for sym, st in sorted(symbol_stats.items(), key=lambda x: x[1]["pnl"]):
+        if st["trades"] >= 2 and (st["wins"] / st["trades"] < 0.4 or st["pnl"] < -5000):
+            flags.append(ui.trade_line(st["pnl"], sym, f"{st['trades']} trades · win {st['wins'] / st['trades'] * 100:.0f}%", st["pnl"]))
 
-    for sym, stats in sorted(symbol_stats.items(), key=lambda x: x[1]["pnl"]):
-        if stats["trades"] >= 2:
-            wr = stats["wins"] / stats["trades"] * 100
-            if wr < 40 or stats["pnl"] < -5000:
-                lines.append(f"   • {sym}: {stats['trades']} trades, {wr:.0f}% WR, ₹{stats['pnl']:,.0f}")
-
-    lines.append(f"{DIVIDER}")
-    lines.append(f"<i>Backtest completed {datetime.now().strftime('%d-%b %H:%M')} IST</i>")
-
-    return "\n".join(lines)
+    ret = f"  {total_pnl / total_capital * 100:+.1f}%" if total_capital else ""
+    return ui.join(
+        ui.header(ui.tone(total_pnl), "Weekend backtest",
+                  f"{period_start.strftime('%d %b')} – {period_end.strftime('%d %b %Y')} · intraday ≥90, BTST ≥86"),
+        ui.RULE,
+        ui.kv([("Net P&L", ui.rupees(total_pnl, 0, signed=True) + ret), ("Trades", f"{len(all_trades)}  win {win_rate:.0f}%"),
+               ("Capital", ui.rupees(total_capital, 0))]),
+        ui.THIN, block("⚡ Intraday", intraday_trades), block("🌙 BTST", btst_trades),
+        ui.THIN, "<b>Score threshold</b>  <i>(* = live setting)</i>", ui.table(sens, "lrrr"),
+        (ui.THIN + "\n<b>Weak symbols</b>\n" + "\n".join(flags)) if flags else "",
+        ui.footer("backtest, before slippage"))
 
 
 def generate_excel_report(period_start: datetime, period_end: datetime,
@@ -791,18 +739,12 @@ def run_weekend_backtest(days_back: int = 5, test_thresholds_flag: bool = False,
             from dotenv import load_dotenv
             import requests
             load_dotenv()
+            from telegram_alerts import tg_ui as ui
             bot_token = os.getenv("TELEGRAM_BOT_TOKEN")
             chat_id = os.getenv("TELEGRAM_CHAT_ID")
-            if bot_token and chat_id:
-                url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
-                requests.post(url, json={"chat_id": chat_id, "text": telegram_report, "parse_mode": "HTML"}, timeout=15)
-
-                # Send Excel
-                url_doc = f"https://api.telegram.org/bot{bot_token}/sendDocument"
-                with open(excel_file, "rb") as f:
-                    files = {"document": (excel_file, f)}
-                    data = {"chat_id": chat_id, "caption": f"📊 Weekend Backtest {datetime.now().strftime('%Y-%m-%d')}", "parse_mode": "HTML"}
-                    requests.post(url_doc, data=data, files=files, timeout=30)
+            if ui.send(bot_token, chat_id, telegram_report):
+                ui.send_document(bot_token, chat_id, excel_file,
+                                 f"📊 Weekend backtest workbook · {datetime.now().strftime('%d %b %Y')}")
                 print("✅ Telegram report sent")
         except Exception as e:
             print(f"⚠️ Telegram send failed: {e}")

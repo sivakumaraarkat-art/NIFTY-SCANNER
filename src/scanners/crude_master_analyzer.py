@@ -35,6 +35,11 @@ import pandas as pd
 import requests
 from dotenv import load_dotenv
 
+_ROOT = Path(__file__).resolve().parents[2]
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+from telegram_alerts import tg_ui as ui  # noqa: E402
+
 if sys.platform == "win32":
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -120,24 +125,43 @@ def _compute_max_pain(strikes: List[float], ce_oi_map: Dict[float, int], pe_oi_m
 def _send_telegram(html_text: str) -> bool:
     token = os.getenv("TELEGRAM_BOT_TOKEN") or os.getenv("PORTFOLIO_TELEGRAM_BOT_TOKEN", "")
     chat_id = os.getenv("TELEGRAM_CHAT_ID") or os.getenv("PORTFOLIO_TELEGRAM_CHAT_ID", "")
-    if not token or not chat_id:
-        print("⚠️ Telegram credentials not configured; skipping Telegram dispatch.")
-        return False
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
-    payload = {
-        "chat_id": chat_id,
-        "text": html_text,
-        "parse_mode": "HTML",
-        "disable_web_page_preview": True,
-    }
-    try:
-        r = requests.post(url, json=payload, timeout=12)
-        r.raise_for_status()
+    ok = ui.send(token, chat_id, html_text)
+    if ok:
         print("✅ Crude Oil analysis dispatched to Telegram.")
-        return True
-    except Exception as e:
-        print(f"❌ Telegram dispatch failed: {e}")
-        return False
+    return ok
+
+
+def render_crude_signal(p: Dict[str, Any], future: str, chg_pct: float, plans: List[Dict[str, Any]]) -> str:
+    bias = p["bias"]
+    icon = {"BULLISH": "🟢", "BEARISH": "🔴"}.get(bias, "⚪")
+    ltp, vwap = float(p["future_ltp"]), float(p["vwap"])
+    piv = p["pivots"]
+    market = ui.kv([
+        ("Future", f"₹{ltp:,.1f}  {chg_pct:+.2f}%"),
+        ("VWAP", f"₹{vwap:,.1f}  {'above' if ltp >= vwap else 'below'}"),
+        ("RSI 15m", f"{float(p['rsi14']):.0f}"),
+        ("PCR", f"{float(p['pcr']):.2f}"),
+        ("Max pain", f"{int(p['max_pain'])}"),
+        ("OI support", f"{int(p['major_support'])} PE"),
+        ("OI resist.", f"{int(p['major_resistance'])} CE"),
+    ])
+    pivots = ui.note(f"Pivots S2 {piv['s2']:.0f} · S1 {piv['s1']:.0f} · P {piv['pivot']:.0f} · R1 {piv['r1']:.0f} · R2 {piv['r2']:.0f}")
+    cards = []
+    for i, pl in enumerate([x for x in plans if "HEDGE" not in x["role"].upper()][:2], 1):
+        cards.append(ui.option_card(
+            f"{i} · BUY {ui.short_contract(pl['tradingsymbol'])}", "🟢" if pl["type"] == "CE" else "🔴",
+            [ui.plain(pl["role"]).lower(), f"spread {float(pl['spread_pct']):.1f}%", f"OI {int(pl['oi']):,}"],
+            float(pl["ltp"]), float(pl["sl"]), float(pl["t1"]), float(pl["t2"]),
+            [("1 lot", ui.rupees(float(pl["capital_1lot"]), 0)), ("Loss at stop", ui.rupees(float(pl["risk_1lot"]), 0))]))
+    head = ui.join(ui.header(icon, f"MCX crude · {bias.lower()}",
+                             f"{ui.short_contract(future)} · conviction {p['conviction']}/100"), market, pivots)
+    hedge = next((pl for pl in plans if "HEDGE" in pl["role"].upper()), None)
+    closing = []
+    if hedge:
+        closing.append(ui.note(f"Hedge only if price breaks VWAP: {ui.short_contract(hedge['tradingsymbol'])} "
+                               f"@ ₹{float(hedge['ltp']):.1f}, stop ₹{float(hedge['sl']):.1f}."))
+    closing.append(ui.footer("signal, not advice"))
+    return ui.scan_message(head, cards, closing)
 
 
 def run_analysis(send_tg: bool = False, save_json: bool = False) -> Dict[str, Any]:
@@ -436,20 +460,7 @@ def run_analysis(send_tg: bool = False, save_json: bool = False) -> Dict[str, An
     }
 
     if send_tg and plans:
-        top = plans[0]
-        tg_msg = (
-            f"🛢️ <b>MCX CRUDE OIL MASTER SIGNAL ({bias})</b>\n"
-            f"──────────────────────\n"
-            f"📊 <b>Future:</b> <code>{html_escape(active_fut['tradingsymbol'])}</code> @ <code>₹{af_ltp:,.1f}</code> ({af_chg_pct:+.2f}%)\n"
-            f"📈 <b>VWAP:</b> <code>₹{current_vwap:,.1f}</code> | <b>RSI:</b> <code>{rsi14:.1f}</code> | <b>PCR:</b> <code>{pcr:.2f}</code>\n"
-            f"🧲 <b>Max Pain:</b> <code>{int(max_pain)}</code> | <b>Res:</b> <code>{int(max_ce_strike)}</code> | <b>Sup:</b> <code>{int(max_pe_strike)}</code>\n"
-            f"──────────────────────\n"
-            f"🎯 <b>Best Strike:</b> <code>{html_escape(top['tradingsymbol'])}</code>\n"
-            f"🟢 <b>Entry:</b> <code>₹{top['ltp']:.1f}</code> | 🛑 <b>SL:</b> <code>₹{top['sl']:.1f}</code>\n"
-            f"🥇 <b>T1:</b> <code>₹{top['t1']:.1f}</code> | 🚀 <b>T2:</b> <code>₹{top['t2']:.1f}</code>\n"
-            f"💰 <b>1-Lot Cap:</b> <code>₹{top['capital_1lot']:,.0f}</code> | <b>Risk:</b> <code>₹{top['risk_1lot']:,.0f}</code>\n"
-            f"⭐ <b>Conviction:</b> <code>{conviction}/100</code>"
-        )
+        tg_msg = render_crude_signal(summary_payload, active_fut["tradingsymbol"], af_chg_pct, plans)
         _send_telegram(tg_msg)
 
     if save_json:

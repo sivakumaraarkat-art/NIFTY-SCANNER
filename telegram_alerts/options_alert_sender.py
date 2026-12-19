@@ -24,7 +24,6 @@ except ImportError:
 
 load_dotenv()
 
-DIVIDER = "──────────────────────"
 
 
 def _get_credentials():
@@ -115,7 +114,7 @@ def render_option_card(i: int, c: dict, is_btst: bool) -> str:
         blocks.append(ui.line("Why", ui.esc(why)))
     warn = str(c.get("warning_tag", "")).strip()
     if warn:
-        blocks.append(ui.note("⚠ " + re.sub(r"[^\w\s%().:+/-]", "", warn).strip()))
+        blocks.append(ui.note("⚠ " + ui.plain(warn)))
     return ui.join(*blocks)
 
 
@@ -133,8 +132,7 @@ def render_options_scan(selected, *, is_btst: bool, batch_id=None, n_stock=0, n_
     else:
         plan = ("Plan: exit all at T1 or the stop. Time stop: out at 90 min unless up 3%. "
                 "No new entries after 13:00; flat by 15:25.")
-    return ui.join(ui.header(icon, title, sub), ui.RULE, f"\n{ui.THIN}\n".join(cards), ui.RULE,
-                   ui.note(plan), ui.footer("paper signals, not advice"))
+    return ui.scan_message(ui.header(icon, title, sub), cards, [ui.note(plan), ui.footer("paper signals, not advice")])
 
 
 def send_options_telegram_alerts(candidates, strategy_name="INTRADAY OPTIONS", *,
@@ -190,61 +188,30 @@ def send_options_telegram_alerts(candidates, strategy_name="INTRADAY OPTIONS", *
     return {"header_sent": header_sent, "cards_sent": cards_sent}
 
 
-def send_btst_exit_telegram_alert(exit_recommendation: dict):
-    """
-    Sends a dedicated 9:15 AM BTST Exit Decision alert with compact formatting.
-    """
-    market_cond = str(exit_recommendation.get("market_condition", "flat")).lower()
-    gap_pct = float(exit_recommendation.get("gap_pct", 0.0))
-    entry = float(exit_recommendation.get("entry_price", 0.0))
-    current = float(exit_recommendation.get("current_price", 0.0))
-    sl = float(exit_recommendation.get("powerful_sl", 0.0))
-    recom = exit_recommendation.get("final_recommendation", "Review position")
-    symbol = exit_recommendation.get("symbol", "NIFTY/STOCK")
-
-    if "up" in market_cond or gap_pct > 0.5:
-        gap_emoji = "GAP UP 🚀"
-        icon_hdr = "🟢"
-    elif "down" in market_cond or gap_pct < -0.5:
-        gap_emoji = "GAP DOWN ⚠️"
-        icon_hdr = "🔴"
+def render_btst_exit(r: dict) -> str:
+    gap = float(r.get("gap_pct", 0.0))
+    cond = str(r.get("market_condition", "flat")).lower()
+    entry, cur, sl = float(r.get("entry_price", 0)), float(r.get("current_price", 0)), float(r.get("powerful_sl", 0))
+    if "up" in cond or gap > 0.5:
+        icon, mkt = "🟢", "gap up"
+    elif "down" in cond or gap < -0.5:
+        icon, mkt = "🔴", "gap down"
     else:
-        gap_emoji = "FLAT ⚖️"
-        icon_hdr = "🟡"
+        icon, mkt = "🟡", "flat open"
+    move = (cur - entry) / entry * 100 if entry else 0.0
+    blocks = [ui.header(icon, f"BTST exit check · {r.get('symbol', '')}", f"09:15 · market {gap:+.1f}% {mkt}"),
+              ui.RULE,
+              ui.table([("Entry", f"₹{entry:,.2f}", ""), ("Open", f"₹{cur:,.2f}", f"{move:+.1f}%"),
+                        ("Stop", f"₹{sl:,.2f}", f"{(sl - entry) / entry * 100:+.1f}%" if entry else "")], "lrr"),
+              ui.line("Do", ui.esc(ui.plain(r.get("final_recommendation", "Review position"))))]
+    roll = r.get("rolling_available")
+    if roll and roll.get("strategy") == "ROLL":
+        blocks.append(ui.note(f"Roll option: sell at ₹{cur:,.2f}, buy next day at ₹{float(roll.get('day_2_entry', 0)):,.2f} "
+                              f"(cost basis ₹{float(roll.get('cost_basis_reduced', 0)):,.2f})."))
+    blocks.append(ui.footer("paper"))
+    return ui.join(*blocks)
 
-    pnl_pts = current - entry
-    pnl_pct = (pnl_pts / entry * 100.0) if entry else 0.0
-    pnl_sign = "+" if pnl_pts >= 0 else ""
-    pnl_icon = "🟢" if pnl_pts >= 0 else "🔴"
 
-    lines = [
-        f"{icon_hdr} <b>BTST SMART EXIT (09:15 AM)</b>",
-        f"{DIVIDER}",
-        f"🏷️ <b>Symbol:</b> <code>{html.escape(str(symbol))}</code>",
-        f"📈 <b>Market:</b> <b>{gap_pct:+.1f}%</b> ({gap_emoji})",
-        "",
-        "💰 <b>POSITION AUDIT</b>",
-        f"├─ 🟢 <b>Entry:</b>   <code>₹{entry:,.2f}</code>",
-        f"├─ ⚡ <b>Open:</b>    <code>₹{current:,.2f}</code>",
-        f"├─ 📈 <b>P&L:</b>     {pnl_icon} <b>{pnl_sign}{pnl_pts:.2f} ({pnl_pct:+.1f}%)</b>",
-        f"└─ 🛑 <b>SL:</b>      <code>₹{sl:,.2f}</code>",
-        "",
-        "🎯 <b>RECOMMENDATION:</b>",
-        f"<b>{html.escape(str(recom))}</b>",
-    ]
-
-    rolling = exit_recommendation.get("rolling_available")
-    if rolling and rolling.get("strategy") == "ROLL":
-        lines.extend([
-            "",
-            "🔄 <b>ROLLING RECOVERY:</b>",
-            f"├─ Sell current at <code>₹{current:,.2f}</code>.",
-            f"└─ Buy D+1 @ <code>₹{rolling.get('day_2_entry', 0):,.2f}</code> (Basis: <code>₹{rolling.get('cost_basis_reduced', 0):,.2f}</code>).",
-        ])
-
-    lines.extend([
-        f"{DIVIDER}",
-        "✅ <i>Execution ready. Manage risk per plan.</i>",
-    ])
-
-    _send_tg("\n".join(lines))
+def send_btst_exit_telegram_alert(exit_recommendation: dict):
+    """9:15 AM BTST exit decision."""
+    return _send_tg(render_btst_exit(exit_recommendation))

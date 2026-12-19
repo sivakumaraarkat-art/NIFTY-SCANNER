@@ -421,7 +421,6 @@ def generate_weekly_audit_excel():
     # Deliver summary and Excel workbook to Telegram & Google Drive
     try:
         from dotenv import load_dotenv
-        import requests
 
         load_dotenv()
         bot_token = os.getenv("TELEGRAM_BOT_TOKEN")
@@ -434,38 +433,23 @@ def generate_weekly_audit_excel():
             pnl_sign = "+" if total_pnl >= 0 else ""
             ret_pct = (total_pnl / total_capital * 100) if total_capital else 0.0
 
-            # 1. Weekly Text Summary Card
-            summary_msg = (
-                f"📊 <b>WEEKLY OPTIONS & BTST PERFORMANCE AUDIT</b>\n"
-                f"{DIVIDER}\n"
-                f"📅 <b>Week Ending:</b>  <code>{datetime.now().strftime('%d-%b-%Y')}</code>\n"
-                f"📊 <b>Unique Setups:</b><code>{total_signals} Setups (Deduplicated)</code>\n"
-                f"🎯 <b>Win Rate:</b>      <b>{win_rate:.1f}%</b> ({total_wins} Wins / {total_signals - total_wins} Losses)\n"
-                f"💵 <b>Total Capital:</b> <code>₹{total_capital:,.0f}</code>\n"
-                f"💰 <b>NET REALIZED P&L:</b> <b>{pnl_sign}₹{total_pnl:,.2f}</b> (<b>{ret_pct:+.1f}%</b>)\n"
-                f"{DIVIDER}\n"
-                f"📁 <i>Full trade-by-trade Excel audit attached below & uploaded to Google Drive.</i>"
-            )
-            requests.post(
-                f"https://api.telegram.org/bot{bot_token}/sendMessage",
-                json={"chat_id": chat_id, "text": summary_msg, "parse_mode": "HTML"},
-                timeout=15
-            )
-
-            # 2. Document Attachment
-            url = f"https://api.telegram.org/bot{bot_token}/sendDocument"
-            with open(output_file, "rb") as f:
-                files = {"document": (output_file, f)}
-                data = {
-                    "chat_id": chat_id,
-                    "caption": f"📊 <b>Weekly_Trade_Audit_{datetime.now().strftime('%Y-%m-%d')}.xlsx</b>",
-                    "parse_mode": "HTML"
-                }
-                response = requests.post(url, data=data, files=files, timeout=30)
-                if response.status_code == 200:
-                    print("Successfully delivered document to Telegram!")
-                else:
-                    print(f"Failed to send document to Telegram: {response.text}")
+            from telegram_alerts import tg_ui as ui
+            summary_msg = ui.join(
+                ui.header(ui.tone(total_pnl), "Weekly options & BTST audit",
+                          f"week ending {datetime.now().strftime('%d %b %Y')}"),
+                ui.RULE,
+                ui.kv([("Net P&L", f"{ui.rupees(total_pnl, 0, signed=True)}  {ret_pct:+.1f}%"),
+                       ("Setups", f"{total_signals}  (deduplicated)"),
+                       ("Win rate", f"{win_rate:.0f}%  {total_wins}W / {total_signals - total_wins}L"),
+                       ("Capital", ui.rupees(total_capital, 0))]),
+                ui.note("Trade-by-trade workbook attached and saved to Google Drive."),
+                ui.footer("paper"))
+            if ui.send(bot_token, chat_id, summary_msg) and ui.send_document(
+                    bot_token, chat_id, output_file,
+                    f"📊 Weekly trade audit · {datetime.now().strftime('%d %b %Y')}"):
+                print("Successfully delivered document to Telegram!")
+            else:
+                print("Telegram delivery incomplete (see warning above).")
 
         # ----------- GOOGLE DRIVE UPLOAD LOGIC -----------
         upload_to_google_drive(output_file)

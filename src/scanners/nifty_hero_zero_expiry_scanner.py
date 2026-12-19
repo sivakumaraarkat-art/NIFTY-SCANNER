@@ -31,6 +31,12 @@ from typing import Dict, List, Any, Optional, Union
 from html import escape as html_escape
 from dotenv import load_dotenv
 
+_ROOT = Path(__file__).resolve().parents[2]
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+from telegram_alerts import tg_ui as ui  # noqa: E402
+from telegram_alerts import hero_zero_cards as hz_cards  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -69,36 +75,11 @@ def tg_points(val: Any, signed: bool = False) -> str:
 
 
 def _send_hero_zero_tg(text: str) -> bool:
-    """Send alert specifically via @Nifty_stage10_paper_bot with V14.7 retry logic."""
-    token = HERO_ZERO_BOT_TOKEN
-    chat = HERO_ZERO_CHAT_ID
-    if not token or not chat:
-        print("⚠️ Hero-Zero Telegram credentials missing.")
-        return False
-
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
-    payload = {
-        "chat_id": chat,
-        "text": text,
-        "parse_mode": "HTML",
-        "disable_web_page_preview": True,
-    }
-
-    for attempt in range(1, 4):
-        try:
-            r = requests.post(url, json=payload, timeout=10)
-            r.raise_for_status()
-            res = r.json()
-            if isinstance(res, dict) and res.get("ok"):
-                print(f"✅ Alert delivered via @Nifty_stage10_paper_bot")
-                return True
-        except Exception as e:
-            if attempt < 3:
-                time.sleep(1.0)
-                continue
-            print(f"❌ [Telegram @Nifty_stage10_paper_bot] Error: {e}")
-            return False
-    return False
+    """Send via @Nifty_stage10_paper_bot (retries, splitting and plain-text fallback live in tg_ui.send)."""
+    ok = ui.send(HERO_ZERO_BOT_TOKEN, HERO_ZERO_CHAT_ID, text)
+    if ok:
+        print("✅ Alert delivered via @Nifty_stage10_paper_bot")
+    return ok
 
 
 try:
@@ -522,73 +503,7 @@ def send_nifty_hero_zero_telegram_alert(candidates: List[Dict[str, Any]], time_l
         print("⚠️ No NIFTY Hero-Zero candidates qualified for dispatch.")
         return
 
-    today_str = f"{datetime.now().strftime('%d-%b-%Y')}"
-    is_synthetic = any(c.get("is_tradable") is False or c.get("is_fallback") is True for c in candidates)
-    header_note = (
-        "SYNTHETIC TEST DATA — NOT TRADABLE"
-        if is_synthetic
-        else "Candidate scan output; setup matches are not trade recommendations."
-    )
-    hdr = (
-        f"🔥 <b>STAGE 10 — NIFTY HERO-ZERO EXPIRY</b> 🔥\n"
-        f"{DIVIDER}\n"
-        f"📅 <b>Expiry:</b>  {tg_code(today_str)}\n"
-        f"🕒 <b>Session:</b> {tg_code(time_label + ' IST')}\n"
-        f"⚡ <b>Payoff:</b>  {tg_code('Asymmetric 2x - 5x Payoff')}\n"
-        f"🤖 <b>Bot:</b>     {tg_code('@Nifty_stage10_paper_bot')}\n"
-        f"{DIVIDER}\n"
-        f"<i>{html_escape(header_note)}</i>"
-    )
-    _send_hero_zero_tg(hdr)
-    time.sleep(0.3)
-
-    for i, c in enumerate(candidates, 1):
-        opt_type = c["option_type"]
-        icon = "🏛️ 🟢" if opt_type == "CE" else "🏛️ 🔴"
-        strike = c["strike"]
-        spot = c["spot_price"]
-        entry = c["ltp"]
-        t1 = c["t1"]
-        t2 = c["t2"]
-        sl = c["sl"]
-        score = c["score"]
-        lots = c["recommended_qty"]
-        lot_sz = c["lot_size"]
-        tot_qty = c["total_shares"]
-        capital = c["capital_needed"]
-        max_risk = c["max_risk"]
-        sl_pts = entry - sl
-        t1_pts = t1 - entry
-        t2_pts = t2 - entry
-        oi_str = f"{c.get('oi', 0):,}" if c.get('oi') else "N/A"
-        vol_str = f"{c.get('volume', 0):,}" if c.get('volume') else "N/A"
-
-        candidate_title = "SYNTHETIC TEST DATA — NOT TRADABLE" if c.get("is_tradable") is False else "SCAN MATCH — NOT A RECOMMENDATION"
-        lines = [
-            f"{icon} <b>#{i} NIFTY {int(strike)} {opt_type} ({candidate_title})</b>",
-            f"{DIVIDER}",
-            f"⭐ <b>Quality Score:</b> {tg_code(f'{score}/100')}",
-            f"🚀 <b>Catalyst:</b>      {tg_code(c['sentiment_catalyst'])}",
-            f"📈 <b>Volume:</b>        {tg_code(vol_str)}",
-            f"📊 <b>Open Interest:</b> {tg_code(oi_str)}",
-            "",
-            "💰 <b>ILLUSTRATIVE LEVELS — NOT A TRADE INSTRUCTION</b>",
-            f"├─ 📊 <b>Spot Price:</b>  {tg_code(tg_money(spot))} (ATM {int(strike)})",
-            f"├─ 🟢 <b>Observed Premium:</b> {tg_code(tg_money(entry))}",
-            f"├─ 🛑 <b>Illustrative SL:</b> {tg_code(tg_money(sl))}",
-            f"├─ 🥇 <b>Illustrative T1:</b> {tg_code(tg_money(t1))}",
-            f"└─ 🚀 <b>Illustrative T2:</b> {tg_code(tg_money(t2))}",
-            "",
-            "📦 <b>POSITION SIZING & RISK</b>",
-            f"├─ 🏷️ <b>Lots:</b>        {tg_code(f'{lots} lots ({lot_sz}/lot = {tot_qty} qty)')}",
-            f"├─ 💵 <b>Capital:</b>     {tg_code(tg_money(capital))}",
-            f"└─ 🛡️ <b>Max Risk:</b>    {tg_code(tg_money(max_risk))}",
-            f"{DIVIDER}",
-            "⚠️ <i>Educational scan output only; verify the live contract, liquidity, and risk independently.</i>",
-        ]
-
-        _send_hero_zero_tg("\n".join(lines))
-        time.sleep(0.3)
+    _send_hero_zero_tg(hz_cards.render_scan("NIFTY", candidates, time_label))
 
 
 def deploy_automated_nifty_gtt(kite: Any, candidate: Dict[str, Any]) -> Optional[int]:
@@ -650,24 +565,13 @@ def deploy_automated_nifty_gtt(kite: Any, candidate: Dict[str, Any]) -> Optional
         rec_lots = candidate.get("recommended_qty", 1)
         qty_label = f"{qty} shares ({rec_lots} Lots)"
 
-        gtt_msg = (
-            f"⚡ <b>AUTOMATED ZERODHA GTT DEPLOYED</b> ⚡\n"
-            f"{DIVIDER}\n"
-            f"🟢 <b>Status:</b>   {tg_code('ACTIVE ON ZERODHA')}\n"
-            f"🆔 <b>GTT ID:</b>   {tg_code(gtt_id)}\n"
-            f"🏛️ <b>Contract:</b> {tg_code(tradingsymbol)}\n"
-            f"🎯 <b>Trigger:</b>  {tg_code(tg_money(trigger_price))} (Breakout entry)\n"
-            f"💵 <b>Limit:</b>    {tg_code(tg_money(limit_price))}\n"
-            f"📦 <b>Quantity:</b> {tg_code(qty_label)}\n"
-            f"💰 <b>Max Risk:</b> {tg_code(tg_money(qty * limit_price))}\n"
-            f"{DIVIDER}\n"
-            f"<i>Order is live on Zerodha exchange servers; will trigger automatically!</i>"
-        )
+        gtt_msg = hz_cards.render_gtt_placed("NIFTY", gtt_id, tradingsymbol, trigger_price, limit_price, qty,
+                                             rec_lots, float(candidate["max_risk"]) if candidate.get("max_risk") is not None else None)
         _send_hero_zero_tg(gtt_msg)
         return gtt_id
     except Exception as e:
         print(f"❌ Automated NIFTY GTT Deployment Failed: {e}")
-        _send_hero_zero_tg(f"⚠️ <b>Automated NIFTY GTT Failed:</b> {html_escape(str(e))}")
+        _send_hero_zero_tg(hz_cards.render_gtt_failed("NIFTY", e))
         return None
 
 
