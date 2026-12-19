@@ -77,23 +77,31 @@ except ImportError:
 # ──────────────────────────────────────────────────────────────
 # 1. WEEKEND & HOLIDAY GUARD
 # ──────────────────────────────────────────────────────────────
-NSE_HOLIDAYS_2026 = [
-    datetime(2026, 1, 26),   # Republic Day
-    datetime(2026, 3, 8),    # Maha Shivaratri
-    datetime(2026, 3, 25),   # Holi
-    datetime(2026, 3, 29),   # Good Friday
-    datetime(2026, 4, 2),    # Eid-ul-Fitr (approx)
-    datetime(2026, 4, 14),   # Ambedkar Jayanti
-    datetime(2026, 5, 15),   # Eid-ul-Adha (approx)
-    datetime(2026, 8, 15),   # Independence Day
-    datetime(2026, 8, 27),   # Janmashtami
-    datetime(2026, 9, 30),   # Mahatma Gandhi Jayanti
-    datetime(2026, 10, 2),   # Gandhi Jayanti (observed)
-    datetime(2026, 10, 25),  # Diwali (approx)
-    datetime(2026, 11, 1),   # Diwali (day 2)
-    datetime(2026, 11, 24),  # Guru Nanak Jayanti / Prakash Gurpurb
-    datetime(2026, 12, 25),  # Christmas
-]
+def load_nse_holidays() -> set:
+    """Load official NSE trading holidays from trader-in/holidays.json with 2026 fallback."""
+    holidays = set()
+    h_path = ROOT / "trader-in" / "holidays.json"
+    if h_path.exists():
+        try:
+            data = json.loads(h_path.read_text(encoding="utf-8"))
+            for item in data.get("CM", []):
+                td = item.get("tradingDate")
+                if td:
+                    holidays.add(datetime.strptime(td, "%d-%b-%Y").date())
+        except Exception:
+            pass
+    if not holidays:
+        holidays = {
+            datetime(2026, 1, 15).date(), datetime(2026, 1, 26).date(),
+            datetime(2026, 3, 3).date(),  datetime(2026, 3, 26).date(),
+            datetime(2026, 3, 31).date(), datetime(2026, 4, 14).date(),
+            datetime(2026, 5, 1).date(),  datetime(2026, 5, 28).date(),
+            datetime(2026, 10, 2).date(), datetime(2026, 10, 20).date(),
+            datetime(2026, 11, 10).date(), datetime(2026, 11, 24).date(),
+            datetime(2026, 12, 25).date(),
+        }
+    return holidays
+
 
 def is_trading_day() -> bool:
     """Check if today is a valid NSE trading day."""
@@ -103,7 +111,7 @@ def is_trading_day() -> bool:
         return True
     if today.weekday() >= 5:
         return False
-    if today.date() in {holiday.date() for holiday in NSE_HOLIDAYS_2026}:
+    if today.date() in load_nse_holidays():
         return False
     return True
 
@@ -117,8 +125,8 @@ def is_market_hours() -> bool:
     return time_type(14, 30) <= now <= time_type(15, 30)
 
 
-def passes_theta_filter(theta: float, ltp: float, max_decay_pct: float = 0.10) -> bool:
-    """Enforce BTST Theta decay boundary (decay should not eat over 10% of option price in 1 day). Tightened from 15%."""
+def passes_theta_filter(theta: float, ltp: float, max_decay_pct: float = 0.15) -> bool:
+    """Enforce BTST Theta decay boundary (decay should not eat over 15% of option price in 1 day)."""
     if ltp <= 0:
         return False
     return (abs(theta) / ltp) <= max_decay_pct
@@ -160,7 +168,7 @@ def get_latest_news_symbols(log_dir: Path) -> list:
                 print(f"⚠️  [SHIELD] Skipping {sym}: Conflicting news reports.")
                 continue
 
-            cred_badge = d.get("credibility_badge", "LOW")
+            cred_badge = d.get("confidence_badge", d.get("credibility_badge", "LOW"))
             has_tier1 = d.get("has_tier1", False) or d.get("supporting_publisher_trusted", False)
             unique_sources = d.get("unique_sources", 1)
             sources_str = d.get("primary_sources", "Unknown")
@@ -325,7 +333,9 @@ def print_btst_results(stock_candidates: list[dict], index_candidates: list[dict
             print(f"   🛡️ Verification: PASS ({t1_str} • {meta.get('unique_sources', 1)} Source(s): {meta.get('sources', 'Unknown')}){dual_note}")
 
         print(f"   Entry: ₹{c['ltp']:.2f} | Powerful SL: ₹{c['powerful_sl']:.2f} (-{c['sl_risk_pct']:.1f}%)")
-        print(f"   Targets: T1: ₹{c['t1']:.2f} (+25%) | T2: ₹{c['t2']:.2f} (+50%)")
+        t1_p = ((c["t1"] - c["ltp"]) / c["ltp"] * 100) if c["ltp"] > 0 else 0.0
+        t2_p = ((c["t2"] - c["ltp"]) / c["ltp"] * 100) if c["ltp"] > 0 else 0.0
+        print(f"   Targets: T1: ₹{c['t1']:.2f} (+{t1_p:.1f}%) | T2: ₹{c['t2']:.2f} (+{t2_p:.1f}%)")
         print(f"   Sizing: {c.get('recommended_qty', 1)} lots ({c.get('lot_size', 1)}/lot) | Capital: ₹{c.get('capital_needed', 0):,.2f} | Max Risk: ₹{c.get('max_risk', 0):,.2f}")
         spread = c.get('spread_pct', 0)
         liq_verdict = "EXCELLENT (<2.5%)" if spread <= 2.5 else ("GOOD (<5%)" if spread <= 5.0 else "FAIR")
@@ -345,7 +355,9 @@ def print_btst_results(stock_candidates: list[dict], index_candidates: list[dict
             spot_str = f"(Spot: ₹{c.get('spot_price', 0):,.2f})" if c.get('spot_price', 0) > 0 else ""
             print(f"\n{i}. {icon} 🏛️ {contract_str} {spot_str} | Score: {c['score']}/100")
             print(f"   Entry: ₹{c['ltp']:.2f} | Powerful SL: ₹{c['powerful_sl']:.2f} (-{c['sl_risk_pct']:.1f}%)")
-            print(f"   Targets: T1: ₹{c['t1']:.2f} (+25%) | T2: ₹{c['t2']:.2f} (+50%)")
+            t1_p = ((c["t1"] - c["ltp"]) / c["ltp"] * 100) if c["ltp"] > 0 else 0.0
+            t2_p = ((c["t2"] - c["ltp"]) / c["ltp"] * 100) if c["ltp"] > 0 else 0.0
+            print(f"   Targets: T1: ₹{c['t1']:.2f} (+{t1_p:.1f}%) | T2: ₹{c['t2']:.2f} (+{t2_p:.1f}%)")
             print(f"   Sizing: {c.get('recommended_qty', 1)} lots ({c.get('lot_size', 1)}/lot) | Capital: ₹{c.get('capital_needed', 0):,.2f} | Max Risk: ₹{c.get('max_risk', 0):,.2f}")
             print(f"   Greeks: Delta: {c['delta']:.2f} | Theta: {c['theta']:.2f}/day | IV: {c['iv']:.1f}%")
             all_results.append(c)
@@ -388,21 +400,15 @@ def parse_args() -> argparse.Namespace:
         help="Comma-separated F&O symbols to scan (ignored if --use-news-candidates is passed)",
     )
     parser.add_argument(
-        "--include-nifty",
+        "--include-nifty", "--include-indices",
         action="store_true",
-        help="Include NIFTY 50 and BANKNIFTY index options in the scan",
+        help="Include NIFTY 50 and SENSEX index options in the scan (legacy alias: --include-nifty)",
     )
     parser.add_argument(
         "--min-score",
         type=int,
         default=90,
         help="Minimum combined score to qualify (0-100, default: 90 for elite conviction)",
-    )
-    parser.add_argument(
-        "--fallback-score",
-        type=int,
-        default=85,
-        help="Fallback minimum score if insufficient candidates at min-score (default: 85)",
     )
     parser.add_argument(
         "--account-size",
@@ -434,6 +440,41 @@ def export_scan_config(args, result_count: int, symbols_scanned: list[str]) -> d
         "sl_strategy": "Powerful 4-Layer (BTST-optimized, Theta-focused)",
         "market_hours_check": is_market_hours(),
     }
+
+
+def save_execution_log(
+    args,
+    all_results: list[dict[str, Any]],
+    stock_candidates: list[dict[str, Any]],
+    index_candidates: list[dict[str, Any]],
+    log_dir: Path,
+) -> Path:
+    """Persist every completed BTST scan, including runs with no candidates."""
+    log_file = log_dir / f"btst_options_scan_powerful_sl_{now_ist().strftime('%Y%m%d_%H%M%S')}.json"
+    log_data = {
+        "status": "completed" if all_results else "no_qualified_candidates",
+        "execution": export_scan_config(args, len(all_results), args.symbols.split(",")),
+        "selected_candidates": all_results,
+        "stocks": [c for c in all_results if c['symbol'] not in INDEX_SYMBOLS],
+        "index": [c for c in all_results if c['symbol'] in INDEX_SYMBOLS],
+        "all_candidates": {"stocks": stock_candidates, "index": index_candidates},
+        "dry_run": args.dry_run,
+        "sl_strategy": "Powerful 4-Layer (BTST-optimized, Theta-focused)",
+        "summary": {
+            "total_candidates": len(all_results),
+            "stocks_count": sum(c["symbol"] not in INDEX_SYMBOLS for c in all_results),
+            "index_count": sum(c["symbol"] in INDEX_SYMBOLS for c in all_results),
+            "min_score_filtered": args.min_score,
+            "sl_method": "Powerful 4-Layer Protection",
+            "whipsaw_protection": "YES - 4 defensive layers",
+        }
+    }
+
+    with open(log_file, 'w', encoding='utf-8') as f:
+        json.dump(log_data, f, indent=2, default=str)
+
+    print(f"\n✅ Execution log saved: {log_file}\n")
+    return log_file
 
 
 def main():
@@ -508,7 +549,7 @@ def main():
         include_nifty=args.include_nifty,
         account_size=args.account_size,
         min_score=args.min_score,
-        min_dte=20,
+        min_dte=3,
     )
 
     # Filter candidates by theta decay limit for BTST
@@ -521,69 +562,16 @@ def main():
         if c['symbol'] in INDEX_SYMBOLS and passes_theta_filter(c['theta'], c['ltp'])
     ]
 
-    # ─── BTST IMPROVEMENTS ───
-    # 1. Apply gap-aware SL recalculation for all candidates
-    # 2. Enforce minimum premium floor for index options
-    # 3. Apply gap-aware SL recalculation
-    from src.scanners.options_data_provider import calculate_powerful_sl_engine
-
-    for c in stock_candidates + index_candidates:
-        is_index = c['symbol'] in INDEX_SYMBOLS
-        entry_price = c['entry_price']
-        delta = c.get('delta', 0.4)
-        iv = c.get('iv', 20)
-        theta = c.get('theta', -30)
-        vega = c.get('vega', 5)
-
-        # Calculate gap from previous close (would need prev_close from quote)
-        # For now, use 0 as placeholder - in production, fetch prev_close
-        gap_pct = 0.0  # Placeholder - would need prev_close from quote
-
-        # Recalculate SL with gap-aware logic
-        sl_data = calculate_powerful_sl_engine(
-            entry_price=c['entry_price'],
-            delta=delta,
-            iv=iv,
-            theta=theta,
-            vega=vega,
-            is_btst=True,
-            days_held=1.5,
-            gap_pct=0.0,  # Placeholder
-            is_index=c['symbol'] in INDEX_SYMBOLS
-        )
-        c['powerful_sl'] = sl_data['powerful_sl']
-        c['sl'] = sl_data['powerful_sl']
-        c['sl_risk'] = sl_data['sl_risk']
-        c['sl_risk_pct'] = sl_data['sl_risk_pct']
-
-        # Recalculate targets with new SL
-        sl_risk = sl_data['sl_risk']
-        t1_gain = max(round(sl_risk * 1.5, 2), round(c['entry_price'] * 0.15, 2))
-        t2_gain = max(round(sl_risk * 2.5, 2), round(c['entry_price'] * 0.25, 2))
-        c['t1'] = round(c['entry_price'] + t1_gain, 2)
-        c['t2'] = round(c['entry_price'] + t2_gain, 2)
-        c['target_1'] = c['t1']
-        c['target_2'] = c['t2']
-        c['sl'] = c['powerful_sl']
-        c['sl_risk'] = sl_risk
-        c['sl_risk_pct'] = sl_data['sl_risk_pct']
-
-        # Update max_risk and profit potentials
-        tot_qty = c.get('total_shares', c.get('recommended_qty', 1) * c.get('lot_size', 1))
-        c['max_risk'] = round(tot_qty * sl_risk, 2)
-        c['potential_profit_t1'] = round(tot_qty * (c['t1'] - c['entry_price']), 2)
-        c['potential_profit_t2'] = round(tot_qty * (c['t2'] - c['entry_price']), 2)
-
-    # Guarantee 2 strikes for BTST: If fewer than 2 qualify at min_score, fallback to fallback_score
+    # Guarantee 2 strikes for BTST: If fewer than 2 qualify at min_score, fallback to top candidates
     if len(stock_candidates) + len(index_candidates) < 2 and candidates_input:
-        print(f"[*] Fallback activated: Only {len(stock_candidates) + len(index_candidates)} candidate(s) qualified at BTST score >={args.min_score}. Lowering threshold to fallback score {args.fallback_score} to ensure 2 strikes are delivered...")
+        print(f"[*] Quality-preserving fallback: only {len(stock_candidates) + len(index_candidates)} candidates qualified at score >={args.min_score}; considering a lower score threshold, while retaining all live contract and theta filters...")
         fallback_resolved = resolve_all_candidates(
             candidates_input,
             is_btst=True,
             include_nifty=args.include_nifty,
             account_size=args.account_size,
-            min_score=args.fallback_score,
-            min_dte=20,
+            min_score=max(50, args.min_score - 10),
+            min_dte=3,
         )
         existing_keys = {c.get("option_symbol") for c in stock_candidates + index_candidates}
         for c in fallback_resolved:
@@ -598,36 +586,13 @@ def main():
 
     if not stock_candidates and not index_candidates:
         print("\n⚠️ No qualified BTST candidates found matching score and theta criteria.")
+        save_execution_log(args, [], stock_candidates, index_candidates, log_dir)
         return
 
     # Print results with powerful SL
     all_results = print_btst_results(stock_candidates, index_candidates, args.account_size)
 
-    # Save execution log
-    log_file = log_dir / f"btst_options_scan_powerful_sl_{now_ist().strftime('%Y%m%d_%H%M%S')}.json"
-
-    log_data = {
-        "execution": export_scan_config(args, len(all_results), args.symbols.split(",")),
-        "selected_candidates": all_results,
-        "stocks": [c for c in all_results if c['symbol'] not in INDEX_SYMBOLS],
-        "index": [c for c in all_results if c['symbol'] in INDEX_SYMBOLS],
-        "all_candidates": {"stocks": stock_candidates, "index": index_candidates},
-        "dry_run": args.dry_run,
-        "sl_strategy": "Powerful 4-Layer (BTST-optimized, Theta-focused)",
-        "summary": {
-            "total_candidates": len(all_results),
-            "stocks_count": sum(c["symbol"] not in INDEX_SYMBOLS for c in all_results),
-            "index_count": sum(c["symbol"] in INDEX_SYMBOLS for c in all_results),
-            "min_score_filtered": args.min_score,
-            "sl_method": "Powerful 4-Layer Protection",
-            "whipsaw_protection": "YES - 4 defensive layers",
-        }
-    }
-
-    with open(log_file, 'w', encoding='utf-8') as f:
-        json.dump(log_data, f, indent=2, default=str)
-
-    print(f"\n✅ Execution log saved: {log_file}\n")
+    log_file = save_execution_log(args, all_results, stock_candidates, index_candidates, log_dir)
 
     if args.dry_run:
         print("DRY RUN: no Telegram messages sent and no daily alert batch created.")

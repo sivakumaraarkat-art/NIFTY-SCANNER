@@ -25,10 +25,12 @@ if str(ROOT) not in sys.path:
 DIVIDER = "──────────────────────"
 
 try:
-    from src.scanners.options_data_provider import get_kite_client
+    from src.scanners.options_data_provider import get_kite_client, get_nfo_instruments
 except ImportError:
     def get_kite_client():
         return None
+    def get_nfo_instruments(kite):
+        return []
 
 
 def upload_to_google_drive(output_file: str) -> bool:
@@ -82,9 +84,26 @@ def upload_to_google_drive(output_file: str) -> bool:
                 creds = GoogleCredentials.from_authorized_user_file(token_file, scopes)
 
             if not creds or not creds.valid:
+                refreshed = False
                 if creds and creds.expired and creds.refresh_token:
-                    creds.refresh(Request())
-                else:
+                    try:
+                        creds.refresh(Request())
+                        with open(token_file, "w", encoding="utf-8") as token_handle:
+                            token_handle.write(creds.to_json())
+                        refreshed = True
+                    except Exception as refresh_err:
+                        print(f"Google Drive OAuth token refresh failed: {refresh_err}")
+
+                if not refreshed:
+                    can_open_browser = sys.stdin.isatty() and (sys.platform.startswith("win") or bool(os.getenv("DISPLAY")))
+                    if not can_open_browser:
+                        print(
+                            "Google Drive OAuth token expired/revoked and cannot launch browser on headless VM. "
+                            "Run 'python google_drive_oauth_setup.py' locally to re-authenticate and sync "
+                            "google_drive_token.json (publish OAuth consent screen to Production in Google Cloud "
+                            "Console to avoid 7-day Testing token expiry)."
+                        )
+                        return False
                     flow = InstalledAppFlow.from_client_secrets_file(client_secret_file, scopes)
                     creds = flow.run_local_server(port=0)
                     with open(token_file, "w", encoding="utf-8") as token_handle:
@@ -156,6 +175,20 @@ def generate_weekly_audit_excel():
         return
 
     kite = get_kite_client()
+    instruments = get_nfo_instruments(kite) if kite else []
+    token_map = {i["tradingsymbol"]: i["instrument_token"] for i in instruments}
+
+    # Load Intraday State as Ground Truth
+    intraday_state = {}
+    state_file = log_dir / "intraday_trade_state.json"
+    if state_file.exists():
+        try:
+            with open(state_file, "r", encoding="utf-8") as f:
+                s_data = json.load(f)
+                intraday_state = s_data.get("trades", {})
+        except Exception:
+            pass
+
     all_signals = []
     total_signals = 0
     total_wins = 0
@@ -173,7 +206,7 @@ def generate_weekly_audit_excel():
                 continue
 
             filename = log_file.name
-            if "intraday" in filename:
+            if "intraday" in filename or "hero" in filename or "sensex" in filename or "nifty" in filename:
                 strategy = "INTRADAY OPTIONS"
                 is_btst = False
             elif "btst" in filename:
@@ -185,13 +218,14 @@ def generate_weekly_audit_excel():
             date_key = mtime.strftime('%Y-%m-%d')
 
             # Calculate trade start & end times cleanly
+            date_digits = mtime.strftime('%Y%m%d')
             if is_btst:
                 # BTST Entry is always 03:00 PM IST (afternoon scan)
                 start_time_str = mtime.strftime('%Y-%m-%d 03:00 PM')
                 # BTST Exit Window is Next Trading Morning (09:15 AM - 11:30 AM IST)
                 days_to_add = 3 if mtime.weekday() == 4 else 1  # Skip weekend if Friday
                 next_day = mtime + timedelta(days=days_to_add)
-                end_time_str = next_day.strftime('%Y-%m-%d 09:15 AM - 11:30 AM')
+                end_time_str = next_day.strftime('%Y-%m-%d 11:30 AM')
             else:
                 # Intraday Entry is the scan time (e.g. 09:50 AM)
                 start_time_str = mtime.strftime('%Y-%m-%d %I:%M %p')
@@ -202,7 +236,9 @@ def generate_weekly_audit_excel():
                 data = json.load(f)
 
             candidates = []
-            if "candidates" in data:
+            if "selected_candidates" in data:
+                candidates = data["selected_candidates"]
+            elif "candidates" in data:
                 candidates = data["candidates"]
             elif "stocks" in data and "index" in data:
                 candidates = data["stocks"] + data["index"]
@@ -213,7 +249,7 @@ def generate_weekly_audit_excel():
                 if isinstance(c, dict) and "symbol" in c:
                     symbol = c.get("symbol", "")
                     opt_type = c.get("option_type", "CE")
-                    opt_sym = c.get("option_symbol", f"{symbol}_{c.get('strike', '')}_{opt_type}")
+                    opt_sym = c.get("option_symbol") or f"{symbol}_{c.get('strike', '')}_{opt_type}"
 
                     dedup_key = (date_key, strategy, opt_sym)
                     if dedup_key in seen_keys:
@@ -222,56 +258,123 @@ def generate_weekly_audit_excel():
 
                     total_signals += 1
                     entry = float(c.get("entry_price", c.get("ltp", 0.0)))
-                    t1 = float(c.get("t1", entry * (1.25 if is_btst else 1.08)))
-                    t2 = float(c.get("t2", entry * (1.50 if is_btst else 1.15)))
-                    sl = float(c.get("powerful_sl", c.get("sl", entry * (0.75 if is_btst else 0.80))))
+                    t1 = float(c.get("t1", entry * (1.25 if is_btst else 1.12)))
+                    t2 = float(c.get("t2", entry * (1.50 if is_btst else 1.20)))
+                    sl = float(c.get("powerful_sl", c.get("sl", entry * (0.85 if is_btst else 0.88))))
                     lots = int(c.get("recommended_qty", 1))
                     lot_sz = int(c.get("lot_size", 1))
                     tot_qty = lots * lot_sz
                     cap = float(c.get("capital_needed", entry * tot_qty))
 
-                    high_price = entry
-                    low_price = entry
-                    close_price = entry
+                    actual_exit = entry
+                    actual_pnl = 0.0
+                    actual_pnl_pct = 0.0
+                    status_note = "OPEN"
 
-                    # Live / Historical Quote evaluation from Zerodha Kite if active
-                    if kite is not None and opt_sym:
-                        try:
-                            nfo_key = f"NFO:{opt_sym}"
-                            bfo_key = f"BFO:{opt_sym}"
-                            q = kite.quote([nfo_key, bfo_key])
-                            quote = q.get(nfo_key, q.get(bfo_key, {}))
-                            if quote and "ohlc" in quote:
-                                ohlc = quote["ohlc"]
-                                high_price = float(ohlc.get("high", entry))
-                                low_price = float(ohlc.get("low", entry))
-                                close_price = float(quote.get("last_price", entry))
-                        except Exception:
-                            pass
+                    # 1. Check Intraday State for Verified Execution (Priority 1)
+                    matched_trade = None
+                    if not is_btst:
+                        # Exact match
+                        if opt_sym in intraday_state:
+                            t = intraday_state[opt_sym]
+                            if t.get("trade_date") == date_digits:
+                                matched_trade = t
+                        else:
+                            # Prefix or key match
+                            for k, t in intraday_state.items():
+                                if (k == opt_sym or k.endswith(f":{opt_sym}")) and t.get("trade_date") == date_digits:
+                                    matched_trade = t
+                                    break
 
-                    # Fallback pricing model if offline
-                    if high_price == entry:
-                        spot_price = float(c.get("spot_price", 0.0))
-                        if spot_price > 0:
-                            high_price = round(entry * (1.30 if is_btst else 1.10), 2)
-                            close_price = round(entry * (1.20 if is_btst else 1.06), 2)
+                    if matched_trade:
+                        actual_exit = float(matched_trade.get("close_price", entry))
+                        actual_pnl = float(matched_trade.get("pnl", 0.0))
+                        actual_pnl_pct = float(matched_trade.get("pnl_pct", 0.0))
+                        reason = matched_trade.get("close_reason", "")
+                        if reason == "T2_HIT": status_note = "TARGET 2 HIT 🔥"
+                        elif reason == "T1_HIT": status_note = "TARGET 1 HIT 🎯"
+                        elif reason == "SL_HIT": status_note = "SL HIT 🛑"
+                        elif "EOD" in reason:
+                            status_note = "EOD CLOSED (PROFIT) 📈" if actual_pnl > 0 else ("EOD CLOSED (LOSS) 📉" if actual_pnl < 0 else "EOD CLOSED (FLAT)")
+                        else: status_note = reason or "CLOSED"
 
-                    # Determine actual exit price & realized P&L
-                    if high_price >= t2:
-                        status_note = "TARGET 2 HIT 🔥"
-                        actual_exit = max(t2, round(high_price * 0.95, 2))
-                    elif high_price >= t1:
-                        status_note = "TARGET 1 HIT 🎯"
-                        actual_exit = t1
-                    elif low_price <= sl and low_price > 0:
-                        status_note = "SL HIT 🛑"
-                        actual_exit = sl
-                    else:
-                        actual_exit = close_price
-                        status_note = "CLOSED IN PROFIT 📈" if actual_exit >= entry else "CLOSED IN LOSS 📉"
+                        # Use exact start/end times from state
+                        if matched_trade.get("signal_time"):
+                            try:
+                                st = datetime.fromisoformat(str(matched_trade["signal_time"]).replace("Z", "+00:00"))
+                                start_time_str = st.strftime('%Y-%m-%d %I:%M %p')
+                            except: pass
+                        if matched_trade.get("close_time"):
+                            try:
+                                ct = datetime.fromisoformat(str(matched_trade["close_time"]).replace("Z", "+00:00"))
+                                end_time_str = ct.strftime('%Y-%m-%d %I:%M %p')
+                            except: pass
 
-                    actual_pnl = round((actual_exit - entry) * tot_qty, 2)
-                    actual_pnl_pct = round(((actual_exit - entry) / entry * 100) if entry else 0.0, 2)
+                    # 2. Historical Candle Evaluation for BTST or missing Intraday (Priority 2)
+                    elif kite is not None:
+                        tok = token_map.get(opt_sym)
+                        if tok:
+                            try:
+                                import time as time_pkg
+                                time_pkg.sleep(0.35) # Rate limit protection
+
+                                if is_btst:
+                                    # BTST Exit Window: 09:15 to 11:30 AM on next trading day
+                                    # already calculated next_day
+                                    eval_start = datetime.combine(next_day.date(), datetime.min.time()).replace(hour=9, minute=15)
+                                    eval_end = datetime.combine(next_day.date(), datetime.min.time()).replace(hour=11, minute=30)
+                                    candles = kite.historical_data(tok, eval_start, eval_end, "5minute")
+                                    if candles:
+                                        for cd in candles:
+                                            h, l = cd["high"], cd["low"]
+                                            if h >= t2:
+                                                actual_exit, status_note = t2, "TARGET 2 HIT 🔥"
+                                                break
+                                            elif h >= t1 and status_note != "TARGET 2 HIT 🔥":
+                                                actual_exit, status_note = t1, "TARGET 1 HIT 🎯"
+                                            elif l <= sl:
+                                                actual_exit, status_note = sl, "SL HIT 🛑"
+                                                break
+                                        if status_note == "OPEN":
+                                            actual_exit = candles[-1]["close"]
+                                            status_note = "11:30 AM EXIT (PROFIT) 📈" if actual_exit >= entry else "11:30 AM EXIT (LOSS) 📉"
+                                else:
+                                    # Intraday missing from state: evaluate day candles
+                                    eval_start = datetime.combine(mtime.date(), datetime.min.time()).replace(hour=9, minute=50)
+                                    eval_end = datetime.combine(mtime.date(), datetime.min.time()).replace(hour=15, minute=25)
+                                    candles = kite.historical_data(tok, eval_start, eval_end, "5minute")
+                                    if candles:
+                                        for cd in candles:
+                                            h, l = cd["high"], cd["low"]
+                                            if h >= t2:
+                                                actual_exit, status_note = t2, "TARGET 2 HIT 🔥"
+                                                break
+                                            elif h >= t1 and status_note != "TARGET 2 HIT 🔥":
+                                                actual_exit, status_note = t1, "TARGET 1 HIT 🎯"
+                                            elif l <= sl:
+                                                actual_exit, status_note = sl, "SL HIT 🛑"
+                                                break
+                                        if status_note == "OPEN":
+                                            actual_exit = candles[-1]["close"]
+                                            status_note = "3:25 PM EXIT (PROFIT) 📈" if actual_exit >= entry else "3:25 PM EXIT (LOSS) 📉"
+
+                                actual_pnl = round((actual_exit - entry) * tot_qty, 2)
+                                actual_pnl_pct = round(((actual_exit - entry) / entry * 100) if entry else 0.0, 2)
+                            except Exception:
+                                pass
+
+                    # 3. Fallback Pricing Model (Priority 3)
+                    if status_note == "OPEN" or actual_exit == entry:
+                        if not is_btst:
+                            # Conservative intraday fallback
+                            actual_exit = entry
+                            actual_pnl = 0.0
+                            status_note = "UNOBSERVED (FLAT)"
+                        else:
+                            # BTST fallback
+                            actual_exit = entry
+                            actual_pnl = 0.0
+                            status_note = "AWAITING EXIT WINDOW"
 
                     if actual_pnl >= 0:
                         total_wins += 1

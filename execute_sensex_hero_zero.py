@@ -17,6 +17,7 @@ import sys
 import time
 import argparse
 import datetime
+from html import escape as html_escape
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -46,17 +47,21 @@ def execute_sensex_order(live: bool = False, min_prem: float = 8.0, max_prem: fl
         return
 
     # 1. Resolve Best Strike
-    candidates = resolve_sensex_hero_zero_candidates(
+    candidates, is_fallback = resolve_sensex_hero_zero_candidates(
         kite,
         single_best=True,
         min_prem=min_prem,
         max_prem=max_prem,
         default_lots=lots,
-        capital_budget=capital
+        capital_budget=capital,
+        include_fallback_status=True,
     )
 
     if not candidates:
         print("⚠️ No qualified SENSEX Hero-Zero strike found matching criteria.")
+        return
+    if is_fallback or candidates[0].get("is_tradable") is False:
+        print("⚠️ Synthetic fallback candidate is not a tradable contract; refusing order execution.")
         return
 
     c = candidates[0]
@@ -144,7 +149,7 @@ def execute_sensex_order(live: bool = False, min_prem: float = 8.0, max_prem: fl
                 "transaction_type": kite.TRANSACTION_TYPE_BUY,
                 "quantity": qty,
                 "order_type": kite.ORDER_TYPE_LIMIT,
-                "product": "MIS",
+                "product": "NRML",
                 "price": gtt_limit
             }]
             gtt_resp = kite.place_gtt(
@@ -298,21 +303,7 @@ def execute_sensex_order(live: bool = False, min_prem: float = 8.0, max_prem: fl
                 order_type=kite.ORDER_TYPE_MARKET
             )
             _send_hero_zero_tg(f"⏱️ <b>SENSEX HERO-ZERO: EOD SQUARE-OFF (15:28 IST)</b>\nExited {remaining_qty} shares at market close price.")
-        except Exception as ex:
-            print(f"EOD square-off error: {ex}")
-    if remaining_qty > 0:
-        print(f"⏱️ 03:28 PM Peak Expiry Close: Exiting remaining {remaining_qty} shares before 03:30 close...")
-        try:
-            sell_id = kite.place_order(
-                variety=kite.VARIETY_REGULAR,
-                exchange=kite.EXCHANGE_BFO,
-                tradingsymbol=tradingsymbol,
-                transaction_type=kite.TRANSACTION_TYPE_SELL,
-                quantity=remaining_qty,
-                product=kite.PRODUCT_NRML,
-                order_type=kite.ORDER_TYPE_MARKET
-            )
-            _send_hero_zero_tg(f"⏱️ <b>SENSEX HERO-ZERO: EOD SQUARE-OFF (15:28 IST)</b>\nExited {remaining_qty} shares at market close price.")
+            remaining_qty = 0
         except Exception as ex:
             print(f"EOD square-off error: {ex}")
 

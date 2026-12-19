@@ -18,10 +18,11 @@ Capabilities:
 from __future__ import annotations
 
 import os
+import sys
 import time
 import json
 import math
-import datetime as dt
+import datetime
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Any
 
@@ -92,19 +93,9 @@ FALLBACK_LOT_SIZES = {
 
 # ─── P7: BE/BZ SERIES BLOCK ───
 # Trade-to-trade (BE/BZ) series have no intraday exit - dangerous for BTST
+# Only truly illiquid / known T2T symbols; active F&O stocks are checked dynamically via instrument master series
 BE_BZ_SYMBOLS = {
-    # These are known BE/BZ series symbols (updated from NSE circular)
-    # Format: symbol -> True if BE/BZ series
-    # Note: Check via instrument master segment/series field
-    "GTLINFRA", "SATIN", "VODAFONE", "SUZLON", "RPOWER", "IDEA",
-    "YESBANK", "PNB", "BANKINDIA", "CANBK", "UNIONBANK", "INDIANB",
-    "IOC", "BPCL", "HPCL", "GAIL", "ONGC", "OIL", "COALINDIA",
-    "NTPC", "POWERGRID", "NHPC", "SJVN", "THDC", "NLCINDIA",
-    "SAIL", "NMDC", "RINL", "MOIL", "KIOCL", "HINDCOPPER",
-    "BHEL", "BEL", "HAL", "BDL", "MAZAGON", "COCHINSHIP",
-    "GRSE", "HSL", "MDL", "IRCON", "RITES", "RAILTEL",
-    "RVNL", "IRFC", "IREDA", "PFC", "RECLTD", "HUDCO",
-    "NHB", "EXIMBANK", "SIDBI", "NABARD", "IIFCL",
+    "GTLINFRA", "RPOWER",
 }
 
 def is_be_bz_series(symbol: str, nfo_instruments: List[dict]) -> bool:
@@ -123,11 +114,19 @@ def is_be_bz_series(symbol: str, nfo_instruments: List[dict]) -> bool:
 
 
 # ─── P4: WEEKLY EXPIRY LOGIC FOR INDICES ───
-INDEX_WEEKLY_EXPIRY_WEEKDAY = 3  # Thursday
-INDEX_MONTHLY_EXPIRY_WEEKDAY = 3  # Last Thursday
+# NIFTY weekly expiry: Tuesday (1); SENSEX weekly expiry: Thursday (3)
+INDEX_WEEKLY_EXPIRY_WEEKDAY_MAP = {
+    "NIFTY": 1,
+    "NIFTY 50": 1,
+    "SENSEX": 3,
+    "BSE SENSEX": 3,
+}
 
-def pick_correct_expiry(sym_opts: List[dict], symbol: str, is_btst: bool, today: dt.date) -> Optional[dt.date]:
-    """Pick correct expiry: prefer weekly (Thursday) for indices unless < min DTE."""
+def pick_correct_expiry(
+    sym_opts: List[dict], symbol: str, is_btst: bool, today: datetime.date,
+    min_dte: int = 0,
+) -> Optional[datetime.date]:
+    """Pick correct expiry: prefer index weekly expiry (Tue for NIFTY, Thu for SENSEX) unless < min DTE."""
     if not sym_opts:
         return None
 
@@ -135,21 +134,21 @@ def pick_correct_expiry(sym_opts: List[dict], symbol: str, is_btst: bool, today:
     if not expiries:
         return None
 
-    # For indices: prefer weekly (Thursday) expiry
     is_index = symbol in INDEX_MAP
-    min_dte = 1 if not is_btst else (1 if is_index else 2)
+    required_dte = max(min_dte, 1 if not is_btst else (1 if is_index else 2))
 
     if is_index:
-        # Find weekly expiries (Thursdays)
-        weekly_exps = [e for e in expiries if e.weekday() == INDEX_WEEKLY_EXPIRY_WEEKDAY]
-        # Filter to those meeting min DTE
-        valid_weekly = [e for e in weekly_exps if (e - today).days >= min_dte]
-        if valid_weekly:
-            return valid_weekly[0]
+        target_wd = INDEX_WEEKLY_EXPIRY_WEEKDAY_MAP.get(symbol.upper())
+        if target_wd is not None:
+            # Allow target weekday or prior day (holiday shift)
+            weekly_exps = [e for e in expiries if e.weekday() in (target_wd, (target_wd - 1) % 7)]
+            valid_weekly = [e for e in weekly_exps if (e - today).days >= required_dte]
+            if valid_weekly:
+                return valid_weekly[0]
 
     # Fallback: nearest expiry meeting min DTE
-    valid_exps = [e for e in expiries if (e - today).days >= min_dte]
-    return valid_exps[0] if valid_exps else expiries[0]
+    valid_exps = [e for e in expiries if (e - today).days >= required_dte]
+    return valid_exps[0] if valid_exps else None
 
 
 # ─── P5: SECTOR CORRELATION MAP ───
@@ -180,11 +179,17 @@ SECTOR_CORRELATION_GROUPS = {
 
 def get_sector_group(symbol: str) -> Optional[str]:
     """Get correlation group for a symbol."""
-    sector = get_stock_sector(symbol)
+    normalized_symbol = symbol.strip().upper() if symbol else ""
     for group, symbols in SECTOR_CORRELATION_GROUPS.items():
-        if symbol in symbols:
+        if normalized_symbol in symbols:
             return group
-    return sector  # Fallback to individual sector
+    return None
+
+
+# Alias for backward compatibility (used by run_crude_swing_scan.py and run_btst_options_scan_powerful_sl.py)
+def get_stock_sector(symbol: str) -> Optional[str]:
+    """Get sector/correlation group for a symbol (alias for get_sector_group)."""
+    return get_sector_group(symbol)
 
 # ──────────────────────────────────────────────────────────────
 # MARKET REGIME & VOLATILITY FILTERS (New)
@@ -247,8 +252,10 @@ def get_market_regime_and_vix(kite: Optional[Any]) -> Tuple[str, float, Optional
         return "NEUTRAL ⚖️", 0.0, None
 
 
-def is_high_volatility_environment(vix: Optional[float], market_vol: str) -> bool:
-    """Check if current environment is high volatility (avoid/reduce trades)."""
+def is_high_volatility_environment(
+    vix: Optional[float], market_vol: Optional[str] = None
+) -> bool:
+    """Check whether VIX is elevated or an available IV regime is extreme."""
     if vix is not None and vix > 18:
         return True
     if market_vol == "extreme":
@@ -258,10 +265,10 @@ def is_high_volatility_environment(vix: Optional[float], market_vol: str) -> boo
 
 def get_time_based_risk_adjustment() -> Dict[str, float]:
     """Get risk adjustments based on time of day."""
-    now = dt.datetime.now().time()
+    now = datetime.datetime.now().time()
 
     # Early morning (9:15-10:00): High noise, widen SL, reduce size
-    if now <= dt.time(10, 0):
+    if now <= datetime.time(10, 0):
         return {
             "sl_multiplier": 1.25,      # 25% wider SL for opening volatility
             "size_multiplier": 0.5,     # Half position size
@@ -269,7 +276,7 @@ def get_time_based_risk_adjustment() -> Dict[str, float]:
             "phase": "OPENING_VOLATILITY"
         }
     # Mid-morning (10:00-11:30): Normal
-    elif now <= dt.time(11, 30):
+    elif now <= datetime.time(11, 30):
         return {
             "sl_multiplier": 1.0,
             "size_multiplier": 1.0,
@@ -277,7 +284,7 @@ def get_time_based_risk_adjustment() -> Dict[str, float]:
             "phase": "NORMAL"
         }
     # Pre-lunch (11:30-12:30): Lower volume, be careful
-    elif now <= dt.time(12, 30):
+    elif now <= datetime.time(12, 30):
         return {
             "sl_multiplier": 1.1,
             "size_multiplier": 0.75,
@@ -285,7 +292,7 @@ def get_time_based_risk_adjustment() -> Dict[str, float]:
             "phase": "PRE_LUNCH_LULL"
         }
     # Afternoon (12:30-14:30): Normal to good
-    elif now <= dt.time(14, 30):
+    elif now <= datetime.time(14, 30):
         return {
             "sl_multiplier": 1.0,
             "size_multiplier": 1.0,
@@ -456,7 +463,7 @@ _NFO_CACHE_DATE = None
 def get_nfo_instruments(kite: Optional[Any], cache_dir: Path = Path("logs")) -> List[dict]:
     """Retrieve NFO, BFO and MCX instruments, caching daily in memory and on disk."""
     global _NFO_CACHE, _NFO_CACHE_DATE
-    today = dt.date.today()
+    today = datetime.date.today()
 
     if _NFO_CACHE is not None and _NFO_CACHE_DATE == today:
         return _NFO_CACHE
@@ -470,7 +477,7 @@ def get_nfo_instruments(kite: Optional[Any], cache_dir: Path = Path("logs")) -> 
                 data = json.load(f)
                 for item in data:
                     if "expiry" in item and item["expiry"]:
-                        item["expiry"] = dt.datetime.strptime(item["expiry"], "%Y-%m-%d").date()
+                        item["expiry"] = datetime.datetime.strptime(item["expiry"], "%Y-%m-%d").date()
                 _NFO_CACHE = data
                 _NFO_CACHE_DATE = today
                 return _NFO_CACHE
@@ -492,7 +499,7 @@ def get_nfo_instruments(kite: Optional[Any], cache_dir: Path = Path("logs")) -> 
             serialized = []
             for item in raw_instruments:
                 exp_date = item.get("expiry")
-                exp_str = exp_date.isoformat() if isinstance(exp_date, (dt.date, dt.datetime)) else str(exp_date)
+                exp_str = exp_date.isoformat() if isinstance(exp_date, (datetime.date, datetime.datetime)) else str(exp_date)
                 serialized.append({
                     "instrument_token": item.get("instrument_token"),
                     "tradingsymbol": item.get("tradingsymbol"),
@@ -511,7 +518,7 @@ def get_nfo_instruments(kite: Optional[Any], cache_dir: Path = Path("logs")) -> 
             for item in serialized:
                 if item["expiry"]:
                     try:
-                        item["expiry"] = dt.datetime.strptime(item["expiry"], "%Y-%m-%d").date()
+                        item["expiry"] = datetime.datetime.strptime(item["expiry"], "%Y-%m-%d").date()
                     except Exception:
                         item["expiry"] = today
             _NFO_CACHE = serialized
@@ -613,9 +620,7 @@ def calculate_powerful_sl_engine(
     theta: float,
     vega: float,
     is_btst: bool = False,
-    days_held: float = 1.0,
-    gap_pct: float = 0.0,
-    is_index: bool = False
+    days_held: float = 1.0
 ) -> Dict[str, Any]:
     iv_pct = iv / 100 if iv > 1 else iv
     theta_abs = abs(theta)
@@ -648,31 +653,15 @@ def calculate_powerful_sl_engine(
         trailing_trigger = round(entry_price * 1.08, 2)
         trailing_sl_new = round(entry_price * 1.01, 2)
     else:
-        # BTST: Gap-aware SL with min 8pts for index, 5pts for stocks
-        min_sl_pts = 15.0 if is_index else 8.0
-
         layer1_buffer = entry_price * (abs(delta) * 0.15)
         layer2_vol_buffer = ((iv_pct / 0.20) * entry_price * 0.08) if iv_pct > 0.20 else 0.0
         layer3_theta_buffer = theta_abs * 1.0 * 2.5
         layer4_vega_buffer = vega_abs * 7.5
 
         total_buffer = layer1_buffer + layer2_vol_buffer + layer3_theta_buffer + layer4_vega_buffer
-
-        # BTST SL: Gap-aware with min pts floor
-        # If gap > 2%, widen SL to protect against gap-through
-        gap_buffer_pts = abs(gap_pct) / 100 * entry_price * (abs(delta) if abs(delta) > 0 else 0.5)
-        gap_buffer_pts = max(gap_buffer_pts, abs(gap_pct) * 0.5) if abs(gap_pct) > 2.0 else 0.0
-
-        # Base SL from engine
-        base_sl_pts = total_buffer
-        min_sl_pts_total = max(min_sl_pts, gap_buffer_pts)
-        sl_pts = max(base_sl_pts, min_sl_pts_total)
-
-        # Cap at 25% max risk
-        max_sl_pts = entry_price * 0.25
-        sl_pts = min(sl_pts, max_sl_pts)
-
-        powerful_sl = round(entry_price - sl_pts, 2)
+        # BTST Overnight SL: Disciplined 12% to 15% cap
+        total_buffer = max(entry_price * 0.12, min(total_buffer, entry_price * 0.15))
+        powerful_sl = round(entry_price - total_buffer, 2)
 
         trailing_trigger = round(entry_price * 1.10, 2)
         trailing_sl_new = round(entry_price * 1.01, 2)
@@ -697,6 +686,10 @@ def calculate_powerful_sl_engine(
 # 5. REAL OPTION CANDIDATE RESOLVER (Supports NSE, BSE & MCX)
 # ──────────────────────────────────────────────────────────────
 
+def is_realized_volatility_too_high(realized_volatility: float) -> bool:
+    return realized_volatility > 35.0
+
+
 def resolve_option_candidate(
     kite: Optional[Any],
     nfo_instruments: List[dict],
@@ -707,12 +700,14 @@ def resolve_option_candidate(
     sentiment_score: int = 70,
     meta: Optional[Dict[str, Any]] = None,
     min_dte: int = 0,
+    spot_quotes: Optional[Dict[str, Any]] = None,
+    pre_open_mode: bool = False,
 ) -> Optional[Dict[str, Any]]:
     opt_type = "PE" if "BEARISH" in sentiment.upper() else "CE"
     symbol = symbol.strip().upper()
     is_index = symbol in INDEX_MAP
     is_crude = "CRUDE" in symbol
-    today = dt.date.today()
+    today = datetime.date.today()
 
     # Resolve spot / underlying price key
     if is_crude:
@@ -731,7 +726,10 @@ def resolve_option_candidate(
         spot_key = f"NSE:{symbol}"
 
     spot_price = 0.0
-    if kite is not None:
+    prefetched_spot = (spot_quotes or {}).get(spot_key)
+    if isinstance(prefetched_spot, dict) and prefetched_spot.get("last_price", 0) > 0:
+        spot_price = float(prefetched_spot["last_price"])
+    elif kite is not None:
         try:
             q = kite.ltp(spot_key)
             if spot_key in q and q[spot_key]["last_price"] > 0:
@@ -776,7 +774,7 @@ def resolve_option_candidate(
         ]
         if sym_opts:
             # P4: Use correct expiry selection (weekly for indices)
-            nearest_exp = pick_correct_expiry(sym_opts, symbol, is_btst, today)
+            nearest_exp = pick_correct_expiry(sym_opts, symbol, is_btst, today, min_dte=min_dte)
             if nearest_exp is None:
                 return None
             t_days = max(1, (nearest_exp - today).days)
@@ -870,20 +868,18 @@ def resolve_option_candidate(
         )
         return None
 
-    # Quality Shield 3: Tight Liquidity Spread Shield
-    # Intraday: Max 2.5% | BTST: Max 2.8% (protects stop loss from being eaten by bid-ask slippage)
+    # Quality Shield 3: Tight Liquidity Spread Shield (skipped in pre-open before 09:15 NFO start)
     max_spread = 2.8 if is_btst else 2.5
-    if spread_pct > max_spread:
+    if not pre_open_mode and spread_pct > max_spread:
         print(
             f"⚠️ SKIPPED: {symbol} {tradingsymbol} bid-ask spread too wide ({spread_pct:.1f}% > {max_spread:.1f}%). Slippage risk."
         )
         return None
 
-    # Quality Shield 4: Active Contract Volume Shield (minimum 200 contracts for intraday, 300 for BTST)
-    # Apply to BOTH Intraday and BTST — illiquid contracts are dangerous overnight too
+    # Quality Shield 4: Active Contract Volume Shield (skipped in pre-open before 09:15 NFO start)
     min_vol = 300 if is_btst else 200
     opt_vol = int(q_info.get("volume", 0)) if isinstance(locals().get("q_info"), dict) else 0
-    if not is_crude and opt_vol < min_vol:
+    if not pre_open_mode and not is_crude and opt_vol < min_vol:
         print(
             f"⚠️ SKIPPED: {symbol} {tradingsymbol} contract volume too low ({opt_vol} contracts < {min_vol}). Illiquid contract."
         )
@@ -920,45 +916,8 @@ def resolve_option_candidate(
     #     print(f"⚠️ SKIPPED: {symbol} has earnings within {EARNINGS_AVOID_DAYS} days. Gap risk.")
     #     return None
 
-    # ─── P8: DTE VALIDATION FOR INTRADAY ───
-    # Reject intraday trades with DTE < 3 (too much gamma risk)
-    if not is_btst and not is_index and not is_crude and t_days < 3:
-        print(f"⚠️ SKIPPED: {symbol} DTE={t_days} < 3 for intraday. High gamma risk.")
-        return None
-
-    # ─── P9: DELTA VALIDATION ───
-    # Reject options with delta outside 0.25-0.55 range (too OTM/ITM)
-    # We'll estimate delta from premium for now, actual delta calculated later
-    # This is a pre-filter; actual delta validation happens after Greeks calculation
-
-    # ─── P10: IV PERCENTILE FILTER ───
-    # Reject options with IV > 90th percentile (too expensive)
-    # Placeholder - would need historical IV data
-
-    # ─── P11: VOLUME FILTER ───
-    # Minimum 500k volume for liquidity (intraday)
-    # Checked later after getting quote
-
     iv = implied_volatility(option_ltp, spot_price, atm_strike, t_days, r=0.07, opt_type=opt_type)
     delta, theta, vega = calculate_greeks(spot_price, atm_strike, t_days, r=0.07, iv_pct=iv, opt_type=opt_type)
-
-    # ─── POST-GREEKS VALIDATION ───
-    # Delta validation: reject if delta outside 0.25-0.55
-    if not is_btst and not is_index and not is_crude:
-        if not (0.25 <= abs(delta) <= 0.55):
-            print(f"⚠️ SKIPPED: {symbol} delta={delta:.2f} outside 0.25-0.55 range.")
-            return None
-
-        # IV percentile check (placeholder - would need historical data)
-        # if iv * 100 > 90:  # 90th percentile threshold
-        #     print(f"⚠️ SKIPPED: {symbol} IV={iv*100:.1f}% > 90th percentile.")
-        #     return None
-
-        # Volume check (500k minimum for intraday liquidity)
-        opt_vol = int(q_info.get("volume", 0)) if isinstance(locals().get("q_info"), dict) else 0
-        if opt_vol < 500000:
-            print(f"⚠️ SKIPPED: {symbol} volume={opt_vol} < 500k for intraday.")
-            return None
 
     sl_data = calculate_powerful_sl_engine(
         entry_price=option_ltp,
@@ -968,8 +927,6 @@ def resolve_option_candidate(
         vega=vega,
         is_btst=is_btst,
         days_held=0.25 if not is_btst else 1.5,
-        gap_pct=gap_pct if 'gap_pct' in locals() else 0.0,
-        is_index=is_index,
     )
     sl_risk = sl_data["sl_risk"]
 
@@ -1050,57 +1007,59 @@ def resolve_option_candidate(
     elif lot_size >= 1500 and recommended_lots > 2:
         recommended_lots = 2
 
-    total_shares = recommended_lots * lot_size
-    capital_needed = round(total_shares * option_ltp, 2)
-    max_risk_actual = round(total_shares * risk_per_share, 2)
-
-    # ─── NIFTY INDEX OPTIONS: Absolute Points SL Override ───
-    # For NIFTY/BANKNIFTY/SENSEX/FINNIFTY/MIDCPNIFTY: Use min 18 pts absolute SL
-    # This overrides % based SL which can be too tight on high premium options
-    # Typical NIFTY option premium: ₹80-150, 13.5% = ₹11-20 pts (too tight for 15-20 pt index wicks)
+    # ─── NIFTY/SENSEX INDEX OPTIONS: Absolute Points SL Override ───
     is_index_option = symbol in INDEX_MAP
     if is_index_option and not is_btst:
-        # P3: Dynamic min-SL by premium tier
-        min_absolute_sl_pts = 15.0 if entry_price < 80 else (18.0 if entry_price < 120 else (22.0 if entry_price < 200 else 25.0))
-        current_sl_pts = entry_price - sl_data["powerful_sl"]
+        min_absolute_sl_pts = 15.0 if option_ltp < 80 else (18.0 if option_ltp < 120 else (22.0 if option_ltp < 200 else 25.0))
+        current_sl_pts = option_ltp - sl_data["powerful_sl"]
         if current_sl_pts < min_absolute_sl_pts:
-            sl_data["powerful_sl"] = round(entry_price - min_absolute_sl_pts, 2)
-            sl_data["sl_risk"] = round(entry_price - sl_data["powerful_sl"], 2)
-            sl_data["sl_risk_pct"] = round((entry_price - sl_data["powerful_sl"]) / entry_price * 100, 2)
+            sl_data["powerful_sl"] = max(0.05, round(option_ltp - min_absolute_sl_pts, 2))
+            sl_data["sl_risk"] = round(option_ltp - sl_data["powerful_sl"], 2)
+            sl_data["sl_risk_pct"] = round((option_ltp - sl_data["powerful_sl"]) / option_ltp * 100, 2)
 
     # ─── BTST GAP PROTECTION (P0 Fix) ───
-    # If overnight gap > 2%, widen SL by gap amount to prevent instant stop-out at 09:15
-    # Backtest showed 78% of BTST SL hits occurred at 09:15-09:20 due to gaps
     if is_btst and kite is not None:
         try:
-            spot_key = INDEX_MAP.get(symbol, f"NSE:{symbol}")
-            spot_quote = kite.quote([spot_key])[spot_key]
+            spot_quote = prefetched_spot if isinstance(prefetched_spot, dict) else kite.quote([spot_key]).get(spot_key, {})
             spot_open = float(spot_quote.get("ohlc", {}).get("open", 0.0))
             spot_prev_close = float(spot_quote.get("ohlc", {}).get("close", 0.0))
             if spot_prev_close > 0 and spot_open > 0:
                 gap_pct = ((spot_open - spot_prev_close) / spot_prev_close) * 100
-                if abs(gap_pct) > 2.0:  # Significant gap (>2%)
-                    # Widen SL by gap amount (in points) + small buffer
+                if abs(gap_pct) > 2.0:
                     gap_buffer_pts = abs(gap_pct) / 100 * spot_price * (abs(delta) if abs(delta) > 0 else 0.5)
-                    gap_buffer_pts = max(gap_buffer_pts, abs(gap_pct) * 0.5)  # Minimum buffer
+                    gap_buffer_pts = max(gap_buffer_pts, abs(gap_pct) * 0.5)
                     current_sl = sl_data["powerful_sl"]
-                    new_sl = round(current_sl - gap_buffer_pts, 2)
-                    # Don't widen beyond 25% total risk
-                    max_sl_risk = entry_price * 0.25
-                    if (entry_price - new_sl) <= max_sl_risk:
+                    new_sl = max(0.05, round(current_sl - gap_buffer_pts, 2))
+                    max_sl_risk = option_ltp * 0.25
+                    if (option_ltp - new_sl) <= max_sl_risk:
                         sl_data["powerful_sl"] = new_sl
-                        sl_data["sl_risk"] = round(entry_price - new_sl, 2)
-                        sl_data["sl_risk_pct"] = round((entry_price - new_sl) / entry_price * 100, 2)
+                        sl_data["sl_risk"] = round(option_ltp - new_sl, 2)
+                        sl_data["sl_risk_pct"] = round((option_ltp - new_sl) / option_ltp * 100, 2)
                         sl_data["gap_adjusted"] = True
                         sl_data["gap_pct"] = round(gap_pct, 2)
                         sl_data["gap_buffer_pts"] = round(gap_buffer_pts, 2)
                         print(f"🛡️ BTST Gap Protection: {symbol} gap {gap_pct:+.2f}%, SL widened by {gap_buffer_pts:.1f}pts to ₹{new_sl}")
-        except Exception as e:
-            # Silent fail - don't block trade on gap protection error
+        except Exception:
             pass
 
+    # Recompute sizing & actual risk AFTER any SL override
+    risk_per_share = sl_data["sl_risk"]
+    risk_per_lot = risk_per_share * lot_size
+    if risk_per_lot > 0:
+        recommended_lots = max(1, int(account_risk_budget / risk_per_lot))
+    if iv * 100 > 40.0 and recommended_lots > 1:
+        recommended_lots = max(1, recommended_lots // 2)
+    if lot_size >= 2500:
+        recommended_lots = 1
+    elif lot_size >= 1500 and recommended_lots > 2:
+        recommended_lots = 2
+
+    total_shares = recommended_lots * lot_size
+    capital_needed = round(total_shares * option_ltp, 2)
+    max_risk_actual = round(total_shares * risk_per_share, 2)
+
     # ─── P1: REALIZED VOLATILITY FILTER ───
-    # Reject trades in low-vol chop (RV < 8%) or erratic high-vol (RV > 35%)
+    # Reject erratic high-vol trades (RV > 35%); low realized volatility is allowed.
     # Uses spot 5-min data from last 20 sessions (cached)
     if kite is not None and not is_index and not is_crude:
         try:
@@ -1109,16 +1068,16 @@ def resolve_option_candidate(
             spot_token = spot_quote.get("instrument_token")
             if spot_token:
                 # Fetch last 20 trading days of 5-min data (approximate)
-                from datetime import datetime, timedelta
-                end_dt = dt.datetime.now()
+                from datetime import datetime as _dt, timedelta
+                end_dt = _dt.now()
                 start_dt = end_dt - timedelta(days=30)
                 hist = kite.historical_data(spot_token, start_dt, end_dt, "5minute")
                 if hist:
                     df = pd.DataFrame(hist)
                     df['returns'] = df['close'].pct_change()
                     rv = df['returns'].std() * np.sqrt(288) * 100  # Annualized from 5-min
-                    if rv < 8.0 or rv > 35.0:
-                        print(f"⚠️ SKIPPED {symbol}: Realized Vol {rv:.1f}% outside 8-35% range (choppy/erratic)")
+                    if is_realized_volatility_too_high(rv):
+                        print(f"⚠️ SKIPPED {symbol}: Realized Vol {rv:.1f}% above 35% limit (erratic)")
                         return None
                     sl_data["realized_vol"] = round(rv, 1)
         except Exception:
@@ -1232,7 +1191,7 @@ def resolve_all_candidates(
                         break
 
             res = resolve_option_candidate(
-                kite, nfo_instruments, idx, idx_sentiment, is_btst=True, account_size=account_size, sentiment_score=idx_score, min_dte=min_dte
+                kite, nfo_instruments, idx, idx_sentiment, is_btst=True, account_size=account_size, sentiment_score=idx_score, min_dte=min_dte, spot_quotes=spot_quotes
             )
             if res and res["score"] >= min_score:
                 results.append(res)
@@ -1257,7 +1216,7 @@ def resolve_all_candidates(
             time.sleep(0.35)
 
         cand = resolve_option_candidate(
-            kite, nfo_instruments, sym, sent, is_btst=is_btst, account_size=account_size, sentiment_score=score, meta=meta, min_dte=min_dte
+            kite, nfo_instruments, sym, sent, is_btst=is_btst, account_size=account_size, sentiment_score=score, meta=meta, min_dte=min_dte, spot_quotes=spot_quotes
         )
         if cand and cand["score"] >= min_score:
             results.append(cand)

@@ -289,19 +289,77 @@ def send_swing_alerts(candidates: list[dict], settings) -> None:
 
 def _format_swing_table(candidates: list[dict]) -> str:
     """
-    Format top candidates into a clean, monospace table for Telegram HTML pre block.
+    Format top candidates into a beautiful, rich HTML table for Telegram.
+    Uses HTML table with styling for a beautiful GUI experience.
     """
-    lines = [
-        "┌─ Stock ────┬── Entry ──┬─ T1 (+6%) ┬── Stop ──┐"
+    rows = [
+        "<table style='border-collapse: collapse; width: 100%; font-family: monospace; font-size: 12px;'>",
+        "  <thead>",
+        "    <tr style='background: linear-gradient(135deg, #4f46e5 0%, #3730a3 100%); color: white; font-weight: 700;'>",
+        "      <th style='padding: 8px 6px; text-align: center; border: 1px solid #3730a3; width: 8%;'>#</th>",
+        "    <th style='padding: 8px 6px; text-align: center; border: 1px solid #3730a3; width: 15%;'>Stock</th>",
+        "    <th style='padding: 8px 6px; text-align: center; border: 1px solid #3730a3; width: 14%;'>Entry</th>",
+        "    <th style='padding: 8px 6px; text-align: center; border: 1px solid #3730a3; width: 14%;'>T1 (+6%)</th>",
+        "    <th style='padding: 8px 6px; text-align: center; border: 1px solid #3730a3; width: 14%;'>T2 (+10%)</th>",
+        "    <th style='padding: 8px 6px; text-align: center; border: 1px solid #3730a3; width: 14%;'>T3 (+15%)</th>",
+        "    <th style='padding: 8px 6px; text-align: center; border: 1px solid #3730a3; width: 14%;'>SL (8%)</th>",
+        "    <th style='padding: 8px 6px; text-align: center; border: 1px solid #3730a3; width: 10%;'>R:R</th>",
+        "    <th style='padding: 8px 6px; text-align: center; border: 1px solid #3730a3; width: 11%;'>Action</th>",
+        "  </thead>",
+        "  <tbody>",
     ]
-    for i, c in enumerate(candidates[:5], 1):
+
+    for i, c in enumerate(candidates[:6], 1):
         sym = str(c.get("symbol", ""))[:8]
         entry = float(c.get("entry", 0.0))
-        t1 = float(c.get("target_1", 0.0))
         sl = float(c.get("stop_loss", 0.0))
-        lines.append(f"│ #{i} {sym:<6} │ ₹{entry:>7,.1f} │ ₹{t1:>7,.1f} │ ₹{sl:>6,.1f} │")
-    lines.append("└────────────┴───────────┴───────────┴──────────┘")
-    return "<pre>" + "\n".join(lines) + "</pre>"
+        t1 = float(c.get("target_1", 0.0))
+        t2 = float(c.get("target_2", 0.0))
+        t3 = float(c.get("target_3", 0.0))
+        score = int(c.get("score", 80))
+
+        # Risk-to-Reward calculations
+        risk = entry - float(c.get("stop_loss", entry * 0.92))
+        rr1 = round((c.get("target_1", entry * 1.06) - entry) / (entry - float(c.get("stop_loss", entry * 0.92))), 1) if entry > float(c.get("stop_loss", 0)) else 1.5
+        rr2 = round((c.get("target_2", entry * 1.10) - entry) / (entry - float(c.get("stop_loss", entry * 0.92))), 1) if entry > float(c.get("stop_loss", 0)) else 2.5
+        rr3 = round((c.get("target_3", entry * 1.15) - entry) / (entry - float(c.get("stop_loss", entry * 0.92))), 1) if entry > float(c.get("stop_loss", 0)) else 4.0
+
+        # Color coding for action
+        score_val = int(c.get("score", 80))
+        if score_val >= 90:
+            score_color = "#10b981"
+            conv_emoji = "🔥"
+        elif score_val >= 80:
+            score_color = "#3b82f6"
+            score_emoji = "🟢"
+        else:
+            score_color = "#f59e0b"
+            score_emoji = "🟡"
+
+        # P&L colors
+        t1_gain = round((float(c.get("target_1", 0)) - float(c.get("entry", 0))) / float(c.get("entry", 1)) * 100, 1)
+        t2_gain = round((float(c.get("target_2", 0)) - float(c.get("entry", 0))) / float(c.get("entry", 1)) * 100, 1)
+
+        row_style = "background: #1e293b;" if i % 2 == 0 else "background: #0f172a;"
+
+        rows.append(f"""
+    <tr style="{row_style}">
+      <td style="padding: 6px 6px; text-align: center; border: 1px solid #334155; color: #fbbf24; font-weight: 700;">#{i}</td>
+      <td style="padding: 6px 6px; text-align: center; border: 1px solid #334155; color: #f8fafc; font-weight: 700;">{sym}</td>
+      <td style="padding: 6px 6px; text-align: center; border: 1px solid #334155; color: #f8fafc;">₹{entry:,.2f}</td>
+      <td style="padding: 6px 6px; text-align: center; border: 1px solid #334155; color: #34d399; font-weight: 600;">₹{t1:,.2f} <span style="color:#94a3b8; font-size:10px;">(+{t1_pct:.1f}%)</span></td>
+      <td style="padding: 6px 6px; text-align: center; border: 1px solid #334155; color: #fbbf24; font-weight: 600;">₹{t2:,.2f} <span style="color:#94a3b8; font-size:10px;">(+{t2_pct:.1f}%)</span></td>
+      <td style="padding: 6px 6px; text-align: center; border: 1px solid #334155; color: #f87171; font-weight: 600;">₹{sl:,.2f} <span style="color:#94a3b8; font-size:10px;">(-{risk_pct:.1f}%)</span></td>
+      <td style="padding: 6px 6px; text-align: center; border: 1px solid #334155; color: #fbbf24; font-weight: 700;">{rr1}R / {rr2}R / {rr3}R</td>
+      <td style="padding: 6px 6px; text-align: center; border: 1px solid #334155; color: {score_color}; font-weight: 700;">{score_val}/100 {score_emoji}</td>
+    </tr>
+        """)
+
+    lines.extend([
+        "  </tbody>",
+        "</table>",
+    ])
+    return "\n".join(lines)
 
 
 def _make_progress_bar(pct: float, max_pct: float = 15.0) -> str:

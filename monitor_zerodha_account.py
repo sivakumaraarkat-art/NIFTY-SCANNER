@@ -23,11 +23,15 @@ if sys.platform == "win32":
         pass
 
 ROOT = Path(__file__).resolve().parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-api_key = open(ROOT / ".kite_api_key", "r", encoding="utf-8").read().strip()
-token = open(ROOT / ".kite_access_token", "r", encoding="utf-8").read().strip()
-kite = KiteConnect(api_key=api_key)
-kite.set_access_token(token)
+from src.scanners.options_data_provider import get_kite_client
+
+kite = get_kite_client()
+if not kite:
+    print("[!] ERROR: Kite client could not be initialized. Token may be expired.")
+    sys.exit(1)
 
 def audit_account(single_shot=True):
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")

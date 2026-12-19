@@ -26,7 +26,7 @@ import time
 from datetime import date, datetime, timedelta
 from html import escape as html_escape
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 
 import requests
 from dotenv import load_dotenv
@@ -206,9 +206,13 @@ def resolve_sensex_hero_zero_candidates(
     default_lots: int = 4,
     capital_budget: float = 1500.0,
     verbose: bool = False,
-) -> tuple[List[Dict[str, Any]], bool]:
-    """Scan and resolve live high-conviction BSE SENSEX Hero-Zero option setups.
-    Returns (candidates, is_fallback).
+    include_fallback_status: bool = False,
+) -> Union[List[Dict[str, Any]], tuple[List[Dict[str, Any]], bool]]:
+    """Resolve BSE SENSEX Hero-Zero options, returning candidates by default.
+
+    Set ``include_fallback_status`` for the internal ``(candidates, is_fallback)``
+    result. Synthetic fallback candidates are marked non-tradable and are not
+    intended as live option recommendations.
     """
     spot_price = 84500.0
     day_open = spot_price
@@ -297,9 +301,16 @@ def resolve_sensex_hero_zero_candidates(
             bid = float(depth["buy"][0].get("price", 0.0)) if depth.get("buy") else 0.0
             ask = float(depth["sell"][0].get("price", 0.0)) if depth.get("sell") else 0.0
 
+            # ── LIQUIDITY GUARD: Reject illiquid SENSEX contracts ──
+            MIN_OI = 50_000
+            MIN_VOL = 100_000
             if not (min_prem <= ltp <= max_prem):
                 continue
-            if vol <= 0:
+            if vol <= 0 or oi <= 0:
+                continue
+            if vol < MIN_VOL or oi < MIN_OI:
+                if verbose:
+                    print(f"   ⚠️ Reject {opt['tradingsymbol']}: vol={vol:,} oi={oi:,} below min (vol>={MIN_VOL:,}, oi>={MIN_OI:,})")
                 continue
 
             strike = float(opt.get("strike", 0.0))
@@ -438,8 +449,11 @@ def resolve_sensex_hero_zero_candidates(
                 "volume": best.get("vol", 0),
             })
 
+    # Synthetic contracts are useful only when there is no broker client at all
+    # (offline/test mode). A live Kite session with no qualifying contracts means
+    # no setup matched; never fabricate tradable-looking candidates from it.
     is_fallback = False
-    if not candidates:
+    if not candidates and kite is None:
         is_fallback = True
         otm_ce_strike = atm_strike + 200.0
         otm_pe_strike = atm_strike - 200.0
@@ -482,6 +496,8 @@ def resolve_sensex_hero_zero_candidates(
                 "iv": 24.5,
                 "oi": 0,
                 "volume": 0,
+                "is_fallback": True,
+                "is_tradable": False,
             })
 
     if single_best and len(candidates) >= 2:
@@ -503,7 +519,13 @@ def resolve_sensex_hero_zero_candidates(
             else:
                 candidates = [cand_pe]
 
-    return (candidates[:1] if single_best else candidates[:2]), is_fallback
+    selected = candidates[:1] if single_best else candidates[:2]
+    for candidate in selected:
+        candidate["is_fallback"] = is_fallback
+        candidate["is_tradable"] = not is_fallback
+    if include_fallback_status:
+        return selected, is_fallback
+    return selected
 
 
 def send_sensex_hero_zero_telegram_alert(
@@ -519,6 +541,8 @@ def send_sensex_hero_zero_telegram_alert(
         return
 
     today_str = datetime.now().strftime("%d-%b-%Y (%A)")
+    is_synthetic = any(c.get("is_tradable") is False or c.get("is_fallback") is True for c in candidates)
+    header_note = "SYNTHETIC TEST DATA — NOT TRADABLE" if is_synthetic else "Candidate scan output; setup matches are not trade recommendations."
     hdr = (
         f"🔥 <b>STAGE 10 — SENSEX HERO-ZERO EXPIRY</b> 🔥\n"
         f"{DIVIDER}\n"
@@ -527,7 +551,7 @@ def send_sensex_hero_zero_telegram_alert(
         f"⚡ <b>Payoff:</b>  {tg_code('Asymmetric 2x - 5x Payoff')}\n"
         f"🤖 <b>Bot:</b>     {tg_code('@Nifty_stage10_paper_bot')}\n"
         f"{DIVIDER}\n"
-        "<i>Top live algorithmic SENSEX Hero-Zero breakout setups:</i>"
+        f"<i>{html_escape(header_note)}</i>"
     )
     _send_hero_zero_tg(hdr)
     time.sleep(0.3)
@@ -560,20 +584,22 @@ def send_sensex_hero_zero_telegram_alert(
         r_r_t2 = round(t2_pts / sl_pts, 2) if sl_pts > 0 else 0.0
         max_risk_pct = round((max_risk / capital * 100), 1) if capital > 0 else 0.0
 
+        is_synthetic = c.get("is_tradable") is False or c.get("is_fallback") is True
+        candidate_title = "SYNTHETIC TEST DATA — NOT TRADABLE" if is_synthetic else "SCAN MATCH — NOT A RECOMMENDATION"
         lines = [
-            f"{icon} <b>#{i} BUY SENSEX {int(strike)} {opt_type} (HERO-ZERO)</b>",
+            f"{icon} <b>#{i} SENSEX {int(strike)} {opt_type} ({candidate_title})</b>",
             f"{DIVIDER}",
             f"⭐ <b>Quality Score:</b> {tg_code(f'{score}/100')}",
             f"🚀 <b>Catalyst:</b>      {tg_code(c['sentiment_catalyst'])}",
             f"📊 <b>Open Interest:</b> {tg_code(oi_str)}",
             f"📈 <b>Volume:</b>        {tg_code(vol_str)}",
             "",
-            "💰 <b>HERO-ZERO TRADE LEVELS</b>",
+            "💰 <b>ILLUSTRATIVE LEVELS — NOT A TRADE INSTRUCTION</b>",
             f"├─ 📊 <b>Spot Price:</b>  {tg_code(tg_money(spot))} (Strike {int(strike)})",
-            f"├─ 🟢 <b>Entry Price:</b> {tg_code(tg_money(entry))} (Live Market)",
-            f"├─ 🛑 <b>Risk SL:</b>     {tg_code(tg_money(sl))} (<b>-{tg_points(sl_pts)} / {sl_pct}%</b>)",
-            f"├─ 🥇 <b>Target 1:</b>    {tg_code(tg_money(t1))} (<b>+{tg_points(t1_pts)} / +{t1_pct}% / {r_r_t1}R</b>)",
-            f"└─ 🚀 <b>Target 2:</b>    {tg_code(tg_money(t2))} (<b>+{tg_points(t2_pts)} / +{t2_pct}% / {r_r_t2}R</b>)",
+            f"├─ 🟢 <b>Observed Premium:</b> {tg_code(tg_money(entry))}",
+            f"├─ 🛑 <b>Illustrative SL:</b>     {tg_code(tg_money(sl))} ({sl_pct}%)",
+            f"├─ 🥇 <b>Illustrative T1:</b>    {tg_code(tg_money(t1))} ({t1_pct}%)",
+            f"└─ 🚀 <b>Illustrative T2:</b>    {tg_code(tg_money(t2))} ({t2_pct}%)",
             "",
             "📦 <b>POSITION SIZING & RISK</b>",
             f"├─ 🏷️ <b>Lots:</b>        {tg_code(f'{lots} lots ({lot_sz}/lot = {tot_qty} qty)')}",
@@ -583,13 +609,13 @@ def send_sensex_hero_zero_telegram_alert(
             "🎯 <b>ZERODHA ORDER EXECUTION TICKET</b>",
             f"├─ 🟢 <b>Action:</b>      BUY {tg_code(c['option_symbol'])}",
             f"├─ 📦 <b>Quantity:</b>    {tg_code(f'{tot_qty} shares ({lots} Lots)')}",
-            f"├─ 💵 <b>Limit Price:</b> {tg_code(tg_money(entry))} (₹{min_prem:.0f} - ₹{max_prem:.0f} target range)",
-            f"├─ 🛑 <b>GTT Stoploss:</b> {tg_code(tg_money(sl))} (Trigger @ {tg_money(sl)})",
-            f"├─ 🥇 <b>Target 1:</b>    {tg_code(tg_money(t1))} (+100% / 2x Multiplier / {r_r_t1}R)",
-            f"└─ 🚀 <b>Target 2:</b>    {tg_code(tg_money(t2))} (+300% / 4x Multibagger / {r_r_t2}R)",
+            f"├─ 💵 <b>Observed Premium:</b> {tg_code(tg_money(entry))} (₹{min_prem:.0f} - ₹{max_prem:.0f} scan range)",
+            f"├─ 🛑 <b>Illustrative SL:</b> {tg_code(tg_money(sl))}",
+            f"├─ 🥇 <b>Illustrative T1:</b>  {tg_code(tg_money(t1))}",
+            f"└─ 🚀 <b>Illustrative T2:</b>  {tg_code(tg_money(t2))}",
             f"{DIVIDER}",
             f"🔬 <b>DEEP ANALYSIS:</b> SL {sl_pct}% ({sl_pts} pts) | T1 {t1_pct}% ({r_r_t1}R) | T2 {t2_pct}% ({r_r_t2}R) | MaxRisk {max_risk_pct}% cap",
-            "🔥 <b>V14.7 STRATEGY:</b> <i>Risk small capital for explosive 2x-5x expiry payoff. Book 50% @ T1!</i>",
+            "⚠️ <i>Educational scan output only; verify the live contract, liquidity, and risk independently.</i>",
         ]
 
         _send_hero_zero_tg("\n".join(lines))
@@ -601,7 +627,8 @@ def deploy_automated_sensex_gtt(kite: Any, candidate: Dict[str, Any]) -> Optiona
     if not kite:
         return None
     tradingsymbol = candidate.get("option_symbol")
-    if not tradingsymbol:
+    if not tradingsymbol or candidate.get("is_tradable") is False or candidate.get("is_fallback") is True:
+        print("⚠️ Refusing SENSEX GTT: candidate is synthetic or marked non-tradable.")
         return None
 
     exchange = "BFO"
@@ -617,12 +644,14 @@ def deploy_automated_sensex_gtt(kite: Any, candidate: Dict[str, Any]) -> Optiona
 
     try:
         existing_gtts = kite.get_gtts()
-        for g in existing_gtts:
-            cond = g.get("condition", {})
-            if "SENSEX" in cond.get("tradingsymbol", "") and g.get("status") in ["active", "triggered"]:
-                kite.delete_gtt(g.get("id"))
     except Exception as e:
-        print(f"Notice during GTT cleanup: {e}")
+        print(f"⚠️ Refusing SENSEX GTT because existing triggers could not be checked: {e}")
+        return None
+    for g in existing_gtts:
+        cond = g.get("condition", {}) or {}
+        if cond.get("tradingsymbol") == tradingsymbol and g.get("status") in ["active", "triggered"]:
+            print(f"⚠️ Refusing duplicate SENSEX GTT; an active trigger already exists for {tradingsymbol}.")
+            return None
 
     buy_orders = [
         {
@@ -674,7 +703,7 @@ def deploy_automated_sensex_gtt(kite: Any, candidate: Dict[str, Any]) -> Optiona
 
 
 def should_deploy_gtt(args: argparse.Namespace) -> bool:
-    """Automated Zerodha GTT runs ONLY at 14:30 (14:25-14:35) and 15:05 (15:03-15:08) IST."""
+    """Automated Zerodha GTT runs only at the cron slots 14:30 (14:25-14:35) and 14:55 (14:50-14:59) IST."""
     if args.no_gtt:
         return False
     if args.auto_gtt:
@@ -734,6 +763,7 @@ def main() -> None:
         default_lots=args.lots,
         capital_budget=args.capital,
         verbose=args.verbose,
+        include_fallback_status=True,
     )
 
     if not candidates:
@@ -746,13 +776,16 @@ def main() -> None:
     if args.dry_run:
         print("\n=== [DRY RUN PREVIEW - SENSEX HERO ZERO] ===")
         for i, c in enumerate(candidates, 1):
+            marker = " [SYNTHETIC — NOT TRADABLE]" if c.get("is_tradable") is False else ""
             print(
-                f"#{i} {c['symbol']} {int(c['strike'])} {c['option_type']} | Sym: {c['option_symbol']} "
+                f"#{i} {c['symbol']} {int(c['strike'])} {c['option_type']}{marker} | Sym: {c['option_symbol']} "
                 f"| Entry: {c['entry_price']} | SL: {c['sl']} | T1: {c['t1']} | T2: {c['t2']} "
                 f"| Catalyst: {c['sentiment_catalyst']}"
             )
+    elif is_fallback:
+        print("⚠️ Synthetic fallback data only: Telegram alert and GTT suppressed; no tradable contract was resolved.")
     else:
-        print(f"\nDispatches Top {len(candidates)} SENSEX Hero-Zero Setups to @Nifty_stage10_paper_bot...")
+        print(f"\nDispatches Top {len(candidates)} SENSEX scan matches to @Nifty_stage10_paper_bot...")
         send_sensex_hero_zero_telegram_alert(
             candidates,
             time_label=time_slot_label,
@@ -761,11 +794,11 @@ def main() -> None:
             capital_budget=args.capital,
         )
 
-        if should_deploy_gtt(args) and candidates and not is_fallback:
+        if should_deploy_gtt(args) and candidates:
             gtt_id = deploy_automated_sensex_gtt(kite, candidates[0])
             gtt_deployed = gtt_id is not None
         else:
-            print("ℹ️ Automated GTT: SKIPPED for this time slot (restricted to 14:30 & 15:05 IST live runs). Telegram alert dispatched!")
+            print("ℹ️ Automated GTT: SKIPPED (not an enabled GTT time slot). Alert dispatched.")
 
     now = datetime.now()
     log_dir = ROOT / "logs"

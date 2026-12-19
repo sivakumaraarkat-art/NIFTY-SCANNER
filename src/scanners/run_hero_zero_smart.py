@@ -103,10 +103,53 @@ def is_sensex_expiry_day(check_dt: datetime = None) -> tuple[bool, str]:
     return False, f"Today is {day_names[weekday]} — SENSEX expiry only on Thursday (or Wed if Thu holiday)"
 
 
+def build_scanner_args(raw_args: list[str], symbol: str, force: bool, auto_gtt: bool, verbose: bool) -> list[str]:
+    """Build child CLI args from wrapper options; never forward wrapper-only values."""
+    import argparse
+
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--symbol", choices=["NIFTY", "SENSEX", "BOTH"], default="BOTH")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--force", action="store_true")
+    parser.add_argument("--no-gtt", action="store_true")
+    parser.add_argument("--auto-gtt", action="store_true")
+    parser.add_argument("--min-prem", type=float, default=None)
+    parser.add_argument("--max-prem", type=float, default=None)
+    parser.add_argument("--lots", type=int, default=None)
+    parser.add_argument("--capital", type=float, default=None)
+    parser.add_argument("--both", action="store_true")
+    parser.add_argument("--verbose", action="store_true")
+    parsed, unknown = parser.parse_known_args(raw_args)
+    if unknown:
+        raise ValueError(f"Unknown wrapper arguments: {' '.join(unknown)}")
+    if parsed.no_gtt and (auto_gtt or parsed.auto_gtt):
+        raise ValueError("--no-gtt and --auto-gtt cannot be used together")
+
+    child_args: list[str] = []
+    allowed_value_flags = ("--lots",) if symbol.upper() == "NIFTY" else ("--min-prem", "--max-prem", "--lots", "--capital")
+    for flag in allowed_value_flags:
+        value = getattr(parsed, flag[2:].replace("-", "_"))
+        if value is not None:
+            child_args.extend([flag, str(value)])
+    if force or parsed.force:
+        child_args.append("--force")
+    if parsed.dry_run:
+        child_args.append("--dry-run")
+    if parsed.both:
+        child_args.append("--both")
+    if parsed.no_gtt:
+        child_args.append("--no-gtt")
+    elif auto_gtt or parsed.auto_gtt:
+        child_args.append("--auto-gtt")
+    if verbose or parsed.verbose:
+        child_args.append("--verbose")
+    return child_args
+
+
 def run_scanner(script_name: str, args: list[str]) -> int:
     """Execute the actual scanner script with given arguments."""
     script_path = ROOT / "src" / "scanners" / script_name
-    filtered_args = [a for a in args if a not in ["NIFTY", "SENSEX", "BOTH"]]
+    filtered_args = list(args)
     cmd = [sys.executable, str(script_path)] + filtered_args
     print(f"🚀 Executing: {' '.join(cmd)}")
     try:
@@ -133,6 +176,8 @@ def main():
     parser.add_argument("--max-prem", type=float, default=15.0, help="Maximum entry premium")
     parser.add_argument("--lots", type=int, default=4, help="Target lots")
     parser.add_argument("--capital", type=float, default=1500.0, help="Capital budget")
+    parser.add_argument("--both", action="store_true", help="Send both CE and PE setups")
+    parser.add_argument("--verbose", action="store_true", help="Print verbose filter diagnostics")
     args, unknown = parser.parse_known_args()
 
     now = datetime.now()
@@ -166,38 +211,49 @@ def main():
         print("\n🧪 DRY RUN: Exiting without executing scanners")
         return 0
 
+    scanner_failures = []
+
     # Execute NIFTY scanner
     if args.symbol in ["NIFTY", "BOTH"] and nifty_run:
         print(f"\n{'='*70}")
         print("🚀 EXECUTING NIFTY HERO ZERO SCANNER")
         print(f"{'='*70}")
-        nifty_args = sys.argv[1:]  # Pass through remaining args
-        nifty_args = [a for a in nifty_args if a not in ["--symbol", "NIFTY", "SENSEX", "BOTH", "--dry-run", "--force"]]
-        if "--force" not in nifty_args:
-            nifty_args.append("--force")
+        nifty_args = build_scanner_args(
+            sys.argv[1:],
+            symbol="NIFTY",
+            force=True,
+            auto_gtt=args.auto_gtt,
+            verbose=args.verbose,
+        )
         ret = run_scanner("nifty_hero_zero_expiry_scanner.py", nifty_args)
         if ret != 0:
             print(f"❌ NIFTY scanner exited with code {ret}")
+            scanner_failures.append(("NIFTY", ret))
 
     # Execute SENSEX scanner
     if args.symbol in ["SENSEX", "BOTH"] and sensex_run:
         print(f"\n{'='*70}")
         print("🚀 EXECUTING SENSEX HERO ZERO SCANNER")
         print(f"{'='*70}")
-        sensex_args = sys.argv[1:]
-        sensex_args = [a for a in sensex_args if a not in ["--symbol", "NIFTY", "SENSEX", "BOTH", "--dry-run", "--force"]]
-        if "--force" not in sensex_args:
-            sensex_args.append("--force")
-        if "--auto-gtt" not in sensex_args and "--no-gtt" not in sensex_args:
-            sensex_args.append("--auto-gtt")
+        sensex_args = build_scanner_args(
+            sys.argv[1:],
+            symbol="SENSEX",
+            force=True,
+            auto_gtt=args.auto_gtt,
+            verbose=args.verbose,
+        )
         ret = run_scanner("sensex_hero_zero_expiry_scanner.py", sensex_args)
         if ret != 0:
             print(f"❌ SENSEX scanner exited with code {ret}")
+            scanner_failures.append(("SENSEX", ret))
 
     if not nifty_run and not sensex_run:
         print("\n📭 No scanners executed today (not an expiry day)")
 
     print(f"\n{'='*70}")
+    if scanner_failures:
+        print(f"❌ SMART WRAPPER FAILED: {scanner_failures}")
+        return 1
     print("✅ SMART WRAPPER COMPLETE")
     print(f"{'='*70}")
     return 0

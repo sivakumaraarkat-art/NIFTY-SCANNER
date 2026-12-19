@@ -63,19 +63,42 @@ def send_telegram_message(text: str) -> bool:
         print("⚠️ Telegram keys missing. Skipping alert dispatch.")
         return False
     url = f"https://api.telegram.org/bot{token}/sendMessage"
-    payload = {
-        "chat_id": chat,
-        "text": text,
-        "parse_mode": "HTML",
-        "disable_web_page_preview": True,
-    }
-    try:
-        r = requests.post(url, json=payload, timeout=15)
-        r.raise_for_status()
-        return r.json().get("ok") is True
-    except Exception as e:
-        print(f"[TELEGRAM] Delivery failed or unknown ({type(e).__name__}).")
-        return False
+
+    # Telegram limit is 4096 characters. Chunk cleanly at newlines if needed.
+    chunks = []
+    if len(text) <= 3800:
+        chunks = [text]
+    else:
+        current_chunk = []
+        current_len = 0
+        for line in text.split("\n"):
+            if current_len + len(line) + 1 > 3800 and current_chunk:
+                chunks.append("\n".join(current_chunk))
+                current_chunk = [line]
+                current_len = len(line) + 1
+            else:
+                current_chunk.append(line)
+                current_len += len(line) + 1
+        if current_chunk:
+            chunks.append("\n".join(current_chunk))
+
+    success = True
+    for chunk in chunks:
+        payload = {
+            "chat_id": chat,
+            "text": chunk,
+            "parse_mode": "HTML",
+            "disable_web_page_preview": True,
+        }
+        try:
+            r = requests.post(url, json=payload, timeout=15)
+            r.raise_for_status()
+            if not r.json().get("ok"):
+                success = False
+        except Exception as e:
+            print(f"[TELEGRAM] Delivery failed or unknown ({type(e).__name__}): {e}")
+            success = False
+    return success
 
 
 def valid_quote_price(quote, at):

@@ -4,9 +4,18 @@ Updates Portfolio_Master_Exit_and_Target_Plan_2026_2027.xlsx with real-time Zero
 """
 
 import datetime
+import sys
 from pathlib import Path
 import openpyxl
 from kiteconnect import KiteConnect
+
+# UTF-8 fix for Windows console
+if sys.platform == "win32":
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
 
 ROOT = Path(__file__).resolve().parent
 api_key = open(ROOT / ".kite_api_key", "r", encoding="utf-8").read().strip()

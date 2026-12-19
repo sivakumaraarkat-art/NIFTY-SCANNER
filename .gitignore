@@ -22,3 +22,19 @@ latest_news_sentiment.xlsx
 *.pdf
 .claude/
 
+
+# Local AI-tool settings
+.agents/
+.codex/
+
+# Bulk copies: downloaded VM logs, extracted archives, zip bundles
+vm_logs/
+extracted_*/
+*.zip
+
+# Personal portfolio data and generated reports (repo is public)
+zerodha_live_portfolio.json
+portfolio_live_recovery_result.json
+*.xlsx
+*.docx
+*_dashboard.html

@@ -76,34 +76,42 @@ except ImportError:
 # ──────────────────────────────────────────────────────────────
 # 1. WEEKEND & HOLIDAY GUARD
 # ──────────────────────────────────────────────────────────────
-NSE_HOLIDAYS_2026 = [
-    datetime(2026, 1, 26),   # Republic Day
-    datetime(2026, 3, 8),    # Maha Shivaratri
-    datetime(2026, 3, 25),   # Holi
-    datetime(2026, 3, 29),   # Good Friday
-    datetime(2026, 4, 2),    # Eid-ul-Fitr (approx)
-    datetime(2026, 4, 14),   # Ambedkar Jayanti
-    datetime(2026, 5, 15),   # Eid-ul-Adha (approx)
-    datetime(2026, 8, 15),   # Independence Day
-    datetime(2026, 8, 27),   # Janmashtami
-    datetime(2026, 9, 30),   # Mahatma Gandhi Jayanti
-    datetime(2026, 10, 2),   # Gandhi Jayanti (observed)
-    datetime(2026, 10, 25),  # Diwali (approx)
-    datetime(2026, 11, 1),   # Diwali (day 2)
-    datetime(2026, 11, 24),  # Guru Nanak Jayanti / Prakash Gurpurb
-    datetime(2026, 12, 25),  # Christmas
-]
+def load_nse_holidays() -> set:
+    """Load official NSE trading holidays from trader-in/holidays.json with 2026 fallback."""
+    holidays = set()
+    h_path = ROOT / "trader-in" / "holidays.json"
+    if h_path.exists():
+        try:
+            data = json.loads(h_path.read_text(encoding="utf-8"))
+            for item in data.get("CM", []):
+                td = item.get("tradingDate")
+                if td:
+                    holidays.add(datetime.strptime(td, "%d-%b-%Y").date())
+        except Exception:
+            pass
+    if not holidays:
+        holidays = {
+            datetime(2026, 1, 15).date(), datetime(2026, 1, 26).date(),
+            datetime(2026, 3, 3).date(),  datetime(2026, 3, 26).date(),
+            datetime(2026, 3, 31).date(), datetime(2026, 4, 14).date(),
+            datetime(2026, 5, 1).date(),  datetime(2026, 5, 28).date(),
+            datetime(2026, 10, 2).date(), datetime(2026, 10, 20).date(),
+            datetime(2026, 11, 10).date(), datetime(2026, 11, 24).date(),
+            datetime(2026, 12, 25).date(),
+        }
+    return holidays
+
 
 def is_trading_day() -> bool:
     """Check if today is a valid NSE trading day."""
     today = datetime.now()
-    today_date = today.replace(hour=0, minute=0, second=0, microsecond=0)
+    today_date = today.date()
     # Special exemption for Diwali Muhurat Trading on Sunday, Nov 8, 2026
-    if today_date == datetime(2026, 11, 8):
+    if today_date == datetime(2026, 11, 8).date():
         return True
     if today.weekday() >= 5:  # Saturday=5, Sunday=6
         return False
-    if today_date in NSE_HOLIDAYS_2026:
+    if today_date in load_nse_holidays():
         return False
     return True
 
@@ -111,7 +119,7 @@ def is_trading_day() -> bool:
 # ──────────────────────────────────────────────────────────────
 # 2. LOG ROTATION
 # ──────────────────────────────────────────────────────────────
-def cleanup_old_logs(log_dir: Path = Path("logs"), days_to_keep: int = 30) -> None:
+def cleanup_old_logs(log_dir: Path = ROOT / "logs", days_to_keep: int = 30) -> None:
     """Delete log files older than specified days."""
     if not log_dir.exists():
         return
@@ -207,7 +215,7 @@ def get_latest_news_symbols(log_dir: Path) -> list:
                 print(f"⚠️  [SHIELD] Skipping {sym}: Conflicting news reports.")
                 continue
 
-            cred_badge = d.get("credibility_badge", "LOW")
+            cred_badge = d.get("confidence_badge", d.get("credibility_badge", "LOW"))
             has_tier1 = d.get("has_tier1", False) or d.get("supporting_publisher_trusted", False)
             unique_sources = d.get("unique_sources", 1)
             sources_str = d.get("primary_sources", "Unknown")
@@ -302,16 +310,16 @@ def get_live_market_movers(kite, nfo_instruments, top_n=8) -> list:
             name = sym.replace("NSE:", "")
             vol = q.get("volume", 0)
 
-            # Filter out illiquid low-volume stocks (need at least 100k volume for reliable options)
-            if vol < 100000:
+            # Filter out illiquid low-volume stocks (relaxed to 30k for broader candidate capture)
+            if vol < 30000:
                 continue
 
             vol_boost = 5 if vol >= 500000 else (2 if vol >= 250000 else 0)
 
-            if pct >= 0.8 and range_pos >= 70:
+            if pct >= 0.3 and range_pos >= 60:
                 tag = "BULLISH 🚀 (Top Gainer + High Volume Surge)" if vol >= 500000 else "BULLISH 🚀 (Technical Breakout)"
                 bullish.append((name, tag, int(min(96, 70 + pct * 5 + vol_boost))))
-            elif pct <= -0.8 and range_pos <= 30:
+            elif pct <= -0.3 and range_pos <= 40:
                 tag = "BEARISH ⚠️ (Top Breakdown + Heavy Sell Volume)" if vol >= 500000 else "BEARISH ⚠️ (Technical Breakdown)"
                 bearish.append((name, tag, int(min(96, 70 + abs(pct) * 5 + vol_boost))))
 
@@ -643,14 +651,8 @@ def print_powerful_sl_results(
         if sym in seen_underlying_in_final:
             continue
 
-        # ─── NEW: MARKET REGIME ALIGNMENT FILTER ───
-        # Reject trades going AGAINST the market regime
-        if "BULLISH" in regime_str and opt_type == "PE":
-            print(f"🛡️ REGIME FILTER: Skipping {sym} {opt_type} - Market is BULLISH, taking PE is counter-trend")
-            continue
-        if "BEARISH" in regime_str and opt_type == "CE":
-            print(f"🛡️ REGIME FILTER: Skipping {sym} {opt_type} - Market is BEARISH, taking CE is counter-trend")
-            continue
+        # Market regime is a ranking hint, not a hard veto: strong stock-specific
+        # catalysts and price action can validly diverge from the index.
 
         # ─── NEW: HIGH IV REJECTION ───
         # Reject extremely high IV trades (vega risk too high)
@@ -684,7 +686,7 @@ def print_powerful_sl_results(
         print(f"⚡ [LATE-SESSION SCALP MODE ACTIVE] Entry after 2:30 PM: T1 calibrated to +7% scalp, SL tightened to -5% for 3:25 PM EOD square-off.")
 
     for i, c in enumerate(selected, 1):
-        if is_late_session:
+        if is_late_session and not c.get("is_late_session"):
             c["is_late_session"] = True
             c["powerful_sl"] = round(c["ltp"] * 0.95, 2)
             c["sl"] = c["powerful_sl"]
@@ -809,6 +811,16 @@ def print_powerful_sl_results(
     return results
 
 
+def parse_min_score(value: str) -> int:
+    try:
+        score = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("must be an integer from 90 to 100") from exc
+    if not 90 <= score <= 100:
+        raise argparse.ArgumentTypeError("must be between 90 and 100 (high-conviction floor)")
+    return score
+
+
 def parse_args() -> argparse.Namespace:
     """Parse command line arguments."""
     parser = argparse.ArgumentParser(
@@ -822,20 +834,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--symbols",
         type=str,
-        default="RELIANCE,TCS,BPCL,VEDL,MARUTI,HDFCBANK",
+        default="RELIANCE,TCS,BPCL,VEDL,MARUTI,HDFCBANK,HINDALCO,SBIN,INFY,AXISBANK,ICICIBANK",
         help="Comma-separated F&O symbols to scan (ignored if --use-news-candidates is passed)",
     )
     parser.add_argument(
         "--min-score",
-        type=int,
+        type=parse_min_score,
         default=90,
-        help="Minimum combined score to qualify (0-100, default: 90 for high conviction)",
-    )
-    parser.add_argument(
-        "--fallback-score",
-        type=int,
-        default=85,
-        help="Fallback minimum score if insufficient candidates at min-score (default: 85)",
+        help="Hard minimum combined score (90-100, default: 90)",
     )
     parser.add_argument(
         "--account-size",
@@ -846,8 +852,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--max-daily-trades",
         type=int,
-        default=12,
-        help="Maximum total intraday option trades allowed per day across all scans (default: 12, strictly capped)",
+        default=10,
+        help="Maximum total intraday option trades allowed per day across all scans (default: 10, strictly capped)",
     )
     parser.add_argument(
         "--max-trades-per-scan",
@@ -888,9 +894,40 @@ def export_scan_config(args, result_count: int, symbols_scanned: list[str]) -> d
     }
 
 
+def save_execution_log(args, results: list[dict[str, Any]], log_dir: Path = ROOT / "logs") -> Path:
+    """Persist every completed scan, including runs with no qualified candidates."""
+    scan_datetime = datetime.now().astimezone()
+    scan_time = scan_datetime.isoformat(timespec="seconds")
+    for candidate in results:
+        candidate["signal_time"] = scan_time
+        candidate["signal_time_source"] = "scanner_observation_not_broker_fill"
+        candidate["entry_price_source"] = "scanner_quote_ltp_not_broker_fill"
+
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_file = log_dir / f"intraday_scan_powerful_sl_{scan_datetime.strftime('%Y%m%d_%H%M%S')}.json"
+    log_data = {
+        "status": "completed" if results else "no_qualified_candidates",
+        "execution": export_scan_config(args, len(results), args.symbols.split(",")),
+        "candidates": results,
+        "sl_strategy": "Powerful 4-Layer (Delta + Vol + Theta + Vega)",
+        "summary": {
+            "total_candidates": len(results),
+            "min_score_filtered": args.min_score,
+            "sl_method": "Powerful 4-Layer Protection",
+            "whipsaw_protection": "YES - 4 defensive layers",
+        }
+    }
+
+    with open(log_file, 'w', encoding='utf-8') as f:
+        json.dump(log_data, f, indent=2, default=str)
+
+    print(f"\n✅ Execution log saved: {log_file}\n")
+    return log_file
+
+
 def main():
     """Main execution function."""
-    cleanup_old_logs(Path("logs"), days_to_keep=30)
+    cleanup_old_logs(ROOT / "logs", days_to_keep=30)
     args = parse_args()
 
     if not args.ignore_holiday and not is_trading_day():
@@ -899,7 +936,7 @@ def main():
         return
 
     today_str = datetime.now().strftime("%Y%m%d")
-    stats = get_today_intraday_trade_stats(Path("logs"), today_str)
+    stats = get_today_intraday_trade_stats(ROOT / "logs", today_str)
 
     max_allowed_sl = args.max_sl_per_day  # Configurable circuit breaker threshold
     now_time = datetime.now().time()
@@ -957,8 +994,8 @@ def main():
     print(f"⏰ [TIME PHASE] {time_adj['phase']} | SL Adj: {time_adj['sl_multiplier']}x | Size Adj: {time_adj['size_multiplier']}x")
 
     # High volatility environment check
-    if is_high_volatility_environment(vix, "extreme"):
-        print(f"\n⚠️ [HIGH VOLATILITY ENVIRONMENT] VIX > 18 or Extreme IV detected.")
+    if is_high_volatility_environment(vix):
+        print(f"\n⚠️ [HIGH VOLATILITY ENVIRONMENT] India VIX is above 18.")
         print(f"   → Reducing trade size by 50% and widening SL by 25% for safety.")
         # Force time-based adjustments for high vol
         time_adj["size_multiplier"] *= 0.5
@@ -971,7 +1008,7 @@ def main():
         return
 
     if getattr(args, 'use_news_candidates', False):
-        news_data = get_latest_news_symbols(Path("logs"))
+        news_data = get_latest_news_symbols(ROOT / "logs")
         movers_data = get_live_market_movers(kite, nfo_instruments, top_n=6)
 
         # Merge news and movers (avoid duplicates by symbol)
@@ -1000,7 +1037,7 @@ def main():
                 combined.append(item)
 
         # Apply Repeated Conviction Boost (+8 pts) if stock appeared in prior hourly scans today
-        appearance_counts = get_today_symbol_appearance_counts(Path("logs"), today_str)
+        appearance_counts = get_today_symbol_appearance_counts(ROOT / "logs", today_str)
         enhanced_combined = []
         for item in combined:
             sym = item[0]
@@ -1043,86 +1080,48 @@ def main():
         min_score=args.min_score,
     )
 
-    # Guarantee 2 strikes per run: If fewer than scan_limit (2) qualify at min_score, fallback to fallback_score
-    if len(resolved) < scan_limit and candidates_input:
-        print(f"[*] Fallback activated: Only {len(resolved)} candidate(s) met score >={args.min_score}. Lowering threshold to fallback score {args.fallback_score} to ensure {scan_limit} strikes are provided...")
-        fallback_resolved = resolve_all_candidates(
-            candidates_input,
-            is_btst=False,
-            include_nifty=False,
-            account_size=args.account_size,
-            min_score=args.fallback_score,
-        )
-        resolved_syms = {r.get("option_symbol") for r in resolved}
-        for r in fallback_resolved:
-            if r.get("option_symbol") not in resolved_syms:
-                resolved.append(r)
-                resolved_syms.add(r.get("option_symbol"))
-            if len(resolved) >= scan_limit:
-                break
-
     if not resolved:
         print("\n⚠️ No qualified option candidates found matching the score criteria.")
+        save_execution_log(args, [])
         return
 
-    # ─── INTRADAY IMPROVEMENTS ───
-    # Apply additional quality filters after resolution
-    filtered_resolved = []
-    for c in resolved:
-        # DTE validation: reject if DTE < 3 for intraday (gamma risk)
-        dte = c.get('dte', 0)
-        if dte < 3 and c.get('symbol') not in ['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY', 'SENSEX']:
-            print(f"⚠️ SKIPPED {c['symbol']}: DTE={dte} < 3 for intraday. High gamma risk.")
-            continue
-
-        # Delta validation: require 0.25-0.55 for good risk/reward
-        delta = c.get('delta', 0)
-        if not (0.25 <= abs(delta) <= 0.55):
-            print(f"⚠️ SKIPPED {c['symbol']}: delta={delta:.2f} outside 0.25-0.55 range.")
-            continue
-
-        # IV percentile check (placeholder - would need historical data)
-        # iv = c.get('iv', 0)
-        # if iv > 90:  # 90th percentile
-        #     print(f"⚠️ SKIPPED {c['symbol']}: IV={iv}% > 90th percentile.")
-        #     continue
-
-        # Volume check (500k minimum for intraday liquidity)
-        vol = c.get('volume', 0)
-        if vol > 0 and vol < 500000 and c.get('symbol') not in ['NIFTY', 'BANKNIFTY', 'FINNIFTY', 'MIDCPNIFTY', 'SENSEX']:
-            print(f"⚠️ SKIPPED {c['symbol']}: volume={vol} < 500k for intraday.")
-            continue
-
-        filtered_resolved.append(c)
-
-    resolved = filtered_resolved
-    if not resolved:
-        print("\n⚠️ No qualified option candidates after quality filters.")
-        return
-
-    regime_str, regime_pct = get_nifty_market_regime(kite)
     print(f"\n🌐 [MARKET SITUATION] NIFTY 50 Regime: {regime_str} ({regime_pct:+.2f}%)")
 
-    # Apply time-based and volatility-based risk adjustments to candidates
+    # Apply time-based and volatility-based risk adjustments once (avoiding double late-session override)
+    is_late_scalp = time_adj.get("phase") == "LATE_SCALP"
     adjusted_results = []
     for c in resolved:
         adj_c = c.copy()
-        # Apply SL multiplier
-        sl_risk = adj_c.get("sl_risk", 0)
-        adj_sl_risk = round(sl_risk * time_adj["sl_multiplier"], 2)
-        adj_c["powerful_sl"] = round(adj_c["entry_price"] - adj_sl_risk, 2)
-        adj_c["sl"] = adj_c["powerful_sl"]
-        adj_c["sl_risk"] = adj_sl_risk
-        adj_c["sl_risk_pct"] = round(adj_sl_risk / adj_c["entry_price"] * 100, 2)
-
-        # Recalculate targets with adjusted SL
-        if not args.force:  # Only apply in live mode
-            t1_gain = max(round(adj_sl_risk * 1.35, 2), round(adj_c["entry_price"] * 0.14, 2))
-            t2_gain = max(round(adj_sl_risk * 2.35, 2), round(adj_c["entry_price"] * 0.24, 2))
-            adj_c["t1"] = round(adj_c["entry_price"] + t1_gain, 2)
-            adj_c["t2"] = round(adj_c["entry_price"] + t2_gain, 2)
+        if is_late_scalp:
+            adj_c["is_late_session"] = True
+            adj_c["powerful_sl"] = round(adj_c["entry_price"] * 0.95, 2)
+            adj_c["sl"] = adj_c["powerful_sl"]
+            adj_sl_risk = round(adj_c["entry_price"] - adj_c["powerful_sl"], 2)
+            adj_c["sl_risk"] = adj_sl_risk
+            adj_c["sl_risk_pct"] = round(adj_sl_risk / adj_c["entry_price"] * 100, 2)
+            adj_c["t1"] = round(adj_c["entry_price"] * 1.07, 2)
+            adj_c["t2"] = round(adj_c["entry_price"] * 1.12, 2)
             adj_c["target_1"] = adj_c["t1"]
             adj_c["target_2"] = adj_c["t2"]
+            w_tag = adj_c.get("warning_tag", "")
+            late_note = "⚡ Late Scalp (+7% T1 | -5% SL | 15:25 EOD Exit)"
+            adj_c["warning_tag"] = f"{w_tag} • {late_note}" if w_tag else late_note
+        else:
+            sl_risk = adj_c.get("sl_risk", 0)
+            adj_sl_risk = round(sl_risk * time_adj["sl_multiplier"], 2)
+            adj_c["powerful_sl"] = max(0.05, round(adj_c["entry_price"] - adj_sl_risk, 2))
+            adj_c["sl"] = adj_c["powerful_sl"]
+            adj_c["sl_risk"] = round(adj_c["entry_price"] - adj_c["powerful_sl"], 2)
+            adj_c["sl_risk_pct"] = round(adj_c["sl_risk"] / adj_c["entry_price"] * 100, 2)
+            adj_sl_risk = adj_c["sl_risk"]
+
+            if not args.force:
+                t1_gain = max(round(adj_sl_risk * 1.35, 2), round(adj_c["entry_price"] * 0.14, 2))
+                t2_gain = max(round(adj_sl_risk * 2.35, 2), round(adj_c["entry_price"] * 0.24, 2))
+                adj_c["t1"] = round(adj_c["entry_price"] + t1_gain, 2)
+                adj_c["t2"] = round(adj_c["entry_price"] + t2_gain, 2)
+                adj_c["target_1"] = adj_c["t1"]
+                adj_c["target_2"] = adj_c["t2"]
 
         # Apply size multiplier
         orig_lots = adj_c.get("recommended_qty", 1)
@@ -1158,32 +1157,7 @@ def main():
         successful_underlying=stats.get("successful_underlying", []),
     )
 
-    # Save execution log with an explicit signal observation time.
-    scan_time = datetime.now().astimezone().isoformat(timespec="seconds")
-    for candidate in results:
-        candidate["signal_time"] = scan_time
-        candidate["signal_time_source"] = "scanner_observation_not_broker_fill"
-        candidate["entry_price_source"] = "scanner_quote_ltp_not_broker_fill"
-    log_dir = Path("logs")
-    log_dir.mkdir(exist_ok=True)
-    log_file = log_dir / f"intraday_scan_powerful_sl_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
-
-    log_data = {
-        "execution": export_scan_config(args, len(results), args.symbols.split(",")),
-        "candidates": results,
-        "sl_strategy": "Powerful 4-Layer (Delta + Vol + Theta + Vega)",
-        "summary": {
-            "total_candidates": len(results),
-            "min_score_filtered": args.min_score,
-            "sl_method": "Powerful 4-Layer Protection",
-            "whipsaw_protection": "YES - 4 defensive layers",
-        }
-    }
-
-    with open(log_file, 'w', encoding='utf-8') as f:
-        json.dump(log_data, f, indent=2, default=str)
-
-    print(f"\n✅ Execution log saved: {log_file}\n")
+    save_execution_log(args, results)
 
     # Send Telegram Alerts
     print("[*] Dispatching alerts to Telegram...")

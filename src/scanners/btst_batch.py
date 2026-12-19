@@ -46,8 +46,9 @@ def select_candidates(stocks, indices):
         if key not in seen:
             unique.append(item)
             seen.add(key)
-    stocks = [c for c in unique if c.get("symbol") not in INDEX_SYMBOLS]
-    indices = [c for c in unique if c.get("symbol") in INDEX_SYMBOLS]
+    rank = lambda c: (float(c.get("score", 0) or 0), -float(c.get("spread_pct", 100) or 100), int(c.get("open_interest", 0) or 0))
+    stocks = sorted((c for c in unique if c.get("symbol") not in INDEX_SYMBOLS), key=rank, reverse=True)
+    indices = sorted((c for c in unique if c.get("symbol") in INDEX_SYMBOLS), key=rank, reverse=True)
     selected = ([c for c in stocks if c.get("option_type") == "CE"][:2] +
                 [c for c in stocks if c.get("option_type") == "PE"][:2])
     selected += [c for c in stocks if c not in selected][:4 - len(selected)]
@@ -111,16 +112,46 @@ def record_delivery(path, batch, candidate, delivered):
         temp.unlink(missing_ok=True)
 
 
-def previous_weekday(today):
+def _load_nse_holidays(log_dir=None):
+    holidays = set()
+    candidates = [
+        Path(__file__).resolve().parents[2] / "trader-in" / "holidays.json",
+        Path("/home/ubuntu/NiftyScanner/STOCK_SWING_V1_updated/trader-in/holidays.json"),
+    ]
+    if log_dir:
+        candidates.insert(0, Path(log_dir).parent / "trader-in" / "holidays.json")
+    for h_path in candidates:
+        if h_path.exists():
+            try:
+                data = json.loads(h_path.read_text(encoding="utf-8"))
+                for item in data.get("CM", []):
+                    td = item.get("tradingDate")
+                    if td:
+                        holidays.add(datetime.strptime(td, "%d-%b-%Y").date())
+                if holidays:
+                    return holidays
+            except Exception:
+                pass
+    return {
+        date(2026, 1, 15), date(2026, 1, 26), date(2026, 3, 3),
+        date(2026, 3, 26), date(2026, 3, 31), date(2026, 4, 14),
+        date(2026, 5, 1), date(2026, 5, 28), date(2026, 10, 2),
+        date(2026, 10, 20), date(2026, 11, 10), date(2026, 11, 24),
+        date(2026, 12, 25),
+    }
+
+
+def previous_weekday(today, log_dir=None):
+    holidays = _load_nse_holidays(log_dir)
     day = today - timedelta(days=1)
-    while day.weekday() >= 5:
+    while day.weekday() >= 5 or day in holidays:
         day -= timedelta(days=1)
     return day
 
 
 def load_batch(log_dir, scan_date=None, at=None):
     today = (at or now_ist()).astimezone(IST).date()
-    target = date.fromisoformat(str(scan_date)) if scan_date else previous_weekday(today)
+    target = date.fromisoformat(str(scan_date)) if scan_date else previous_weekday(today, log_dir=log_dir)
     if target >= today:
         raise ValueError("Next-day report requires a scan date before today (IST).")
     path = batch_path(log_dir, target)

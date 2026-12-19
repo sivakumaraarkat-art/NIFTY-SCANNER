@@ -19,6 +19,7 @@ import argparse
 import json
 import logging
 import re
+import threading
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
@@ -44,6 +45,7 @@ except ImportError:
 # Scanning news is allowed every day. No approximate exchange calendar is used.
 IST = timezone(timedelta(hours=5, minutes=30))
 FETCH_STATUS: dict[str, dict] = {}
+FETCH_STATUS_LOCK = threading.Lock()
 
 # ──────────────────────────────────────────────────────────────
 # F&O Universe - Configured stock aliases; options eligibility is not verified
@@ -351,19 +353,21 @@ def fetch_rss_feed(url: str, max_retries: int = 2) -> list[dict]:
                 status = 'HEALTHY_EMPTY'
                 is_ok = True
 
-            FETCH_STATUS[url] = {
-                'ok': is_ok,
-                'fetched': len(entries),
-                'dated': dated_count,
-                'rejected_no_date': no_date_count,
-                'status': status
-            }
+            with FETCH_STATUS_LOCK:
+                FETCH_STATUS[url] = {
+                    'ok': is_ok,
+                    'fetched': len(entries),
+                    'dated': dated_count,
+                    'rejected_no_date': no_date_count,
+                    'status': status
+                }
             return items
         except (requests.RequestException, ET.ParseError, ValueError) as exc:
             error = str(exc)
             if attempt + 1 < max_retries:
                 time.sleep(0.25)
-    FETCH_STATUS[url] = {'ok': False, 'error': error}
+    with FETCH_STATUS_LOCK:
+        FETCH_STATUS[url] = {'ok': False, 'error': error}
     logger.warning('Feed failed: %s: %s', url, error)
     return []
 
@@ -560,7 +564,7 @@ def analyze_sentiment_and_reason(symbol: str, data: dict) -> dict:
     age_text = f'{age}m ago' if age is not None and age < 60 else f'{age//60}h {age%60}m ago' if age is not None else ''
     date_text = pub.astimezone(IST).strftime('%d-%b-%Y %I:%M %p IST') if pub else 'Unknown'
     return {'symbol':symbol, 'sentiment':direction, 'action_target':'REVIEW MIXED NEWS' if conflicting else 'RESEARCH / WATCH',
-            'action_type':'WATCH', 'confidence_tier':confidence, 'confidence_badge':badge,
+            'action_type':'WATCH', 'confidence_tier':confidence, 'confidence_badge':badge, 'credibility_badge':badge,
             'catalyst_category':category, 'short_explanation':reason,
             'top_headline':top.title if top else '', 'top_headline_url':top.url if top else '',
             'top_headline_published_at':pub.isoformat() if pub else None,
@@ -681,7 +685,6 @@ def main():
         a=analyze_sentiment_and_reason(symbol,data)
         print(f"{symbol:<14} {data['avg_score']:5.1f}  {a['sentiment']:<10} {a['confidence_tier']}")
         print(f"  {a['top_headline']} | {a['news_received_time']}")
-    success=sum(bool(s.get('ok')) for s in FETCH_STATUS.values())
     print(f'Found {len(combined)} stocks. Feeds successful: {success}/{len(FETCH_STATUS)}. JSON: {log}')
     if excel:
         print(f'Excel: {excel}')

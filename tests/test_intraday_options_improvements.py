@@ -1,5 +1,12 @@
-from src.scanners.options_data_provider import calculate_powerful_sl_engine
+import argparse
+
+from src.scanners.options_data_provider import (
+    calculate_powerful_sl_engine,
+    is_high_volatility_environment,
+    is_realized_volatility_too_high,
+)
 from src.scanners.run_options_intraday_scan_powerful_sl import (
+    parse_min_score,
     print_powerful_sl_results,
     get_stock_sector,
 )
@@ -20,6 +27,29 @@ def test_powerful_sl_engine_buffer_range():
     assert 8.0 <= res["sl_risk_pct"] <= 13.5
     assert res["sl_risk"] > 10.0  # Demonstrates it can exceed the old rigid 10.0 limit
     assert res["powerful_sl"] == round(100.0 - res["sl_risk"], 2)
+
+
+def test_high_volatility_uses_observed_vix_or_explicit_extreme_iv():
+    assert not is_high_volatility_environment(15.77)
+    assert is_high_volatility_environment(18.01)
+    assert is_high_volatility_environment(15.77, "extreme")
+
+
+def test_realized_volatility_only_rejects_values_above_upper_limit():
+    assert not is_realized_volatility_too_high(2.9)
+    assert not is_realized_volatility_too_high(35.0)
+    assert is_realized_volatility_too_high(35.1)
+
+
+def test_minimum_score_cannot_be_lowered_below_90():
+    assert parse_min_score("90") == 90
+    assert parse_min_score("95") == 95
+    try:
+        parse_min_score("89")
+    except argparse.ArgumentTypeError:
+        pass
+    else:
+        raise AssertionError("minimum score below 90 should be rejected")
 
 
 def test_stopped_out_contract_is_banned():
@@ -121,8 +151,11 @@ def test_sector_mapping():
 
 if __name__ == "__main__":
     test_powerful_sl_engine_buffer_range()
+    test_high_volatility_uses_observed_vix_or_explicit_extreme_iv()
+    test_realized_volatility_only_rejects_values_above_upper_limit()
+    test_minimum_score_cannot_be_lowered_below_90()
     test_stopped_out_contract_is_banned()
     test_stopped_out_underlying_requires_elite_conviction()
     test_sector_mapping()
-    print("\n✅ ALL 4 TESTS PASSED CLEANLY!")
+    print("\n✅ ALL 7 TESTS PASSED CLEANLY!")
 

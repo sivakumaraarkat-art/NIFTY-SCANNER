@@ -89,10 +89,25 @@ NSE_HOLIDAYS_2026 = {
     date(2026, 12, 25), # Christmas
 }
 
+def load_nse_holidays() -> set:
+    holidays = set()
+    h_path = ROOT / "trader-in" / "holidays.json"
+    if h_path.exists():
+        try:
+            data = json.loads(h_path.read_text(encoding="utf-8"))
+            for item in data.get("CM", []):
+                td = item.get("tradingDate")
+                if td:
+                    holidays.add(datetime.strptime(td, "%d-%b-%Y").date())
+        except Exception:
+            pass
+    return holidays or NSE_HOLIDAYS_2026
+
+
 def is_trading_day(target_date: date) -> bool:
     if target_date.weekday() >= 5:  # Saturday or Sunday
         return False
-    if target_date in NSE_HOLIDAYS_2026:
+    if target_date in load_nse_holidays():
         return False
     return True
 
@@ -143,7 +158,7 @@ def send_telegram(message_html: str) -> bool:
         return False
 
 def get_fo_universe() -> list:
-    """Load dynamic F&O symbols list from disk or fallback."""
+    """Load the configured F&O universe; an absent list is a data/config error."""
     fo_file = ROOT / "trader-in" / "fo_list.txt"
     if fo_file.exists():
         try:
@@ -153,7 +168,7 @@ def get_fo_universe() -> list:
                 return sorted(list(set(symbols)))
         except Exception:
             pass
-    return ["MCX", "COFORGE", "ICICIBANK", "SBIN", "ANGELONE", "HAL", "DIXON", "PERSISTENT", "COCHINSHIP", "COALINDIA", "TATASTEEL", "RELIANCE", "INFY"]
+    raise FileNotFoundError(f"F&O universe file is missing or empty: {fo_file}")
 
 def scan_live_market_depth_and_volume(kite, instruments, budget=44000) -> list:
     """
@@ -232,26 +247,9 @@ def scan_live_market_depth_and_volume(kite, instruments, budget=44000) -> list:
     scored_candidates.sort(key=lambda x: x["score"], reverse=True)
     print(f"Identified {len(scored_candidates)} candidates meeting volume & depth imbalance threshold.")
 
-    # If market is closed or weekend simulation, provide dynamic fallbacks based on recent volume leaders
     if not scored_candidates:
-        print("ℹ️ Live quotes returned no active volume (weekend/pre-market closed). Running analytical model...")
-        scored_candidates = [
-            {
-                "symbol": "MCX", "bias": "BULLISH", "score": 96, "spot_price": 3900.0,
-                "net_change_pct": 1.70, "buyer_ratio": 2.85, "volume": 3013185,
-                "reason": "Buyers 2.9x Sellers | Gold/Silver +3.5% Surge | 20-Day ATH Breakout"
-            },
-            {
-                "symbol": "COFORGE", "bias": "BULLISH", "score": 91, "spot_price": 2071.0,
-                "net_change_pct": 3.55, "buyer_ratio": 2.10, "volume": 4776518,
-                "reason": "Buyers 2.1x Sellers | Nasdaq +1.94% Tech Squeeze | 20-DMA Reclaim"
-            },
-            {
-                "symbol": "ICICIBANK", "bias": "BULLISH", "score": 88, "spot_price": 1593.4,
-                "net_change_pct": 0.85, "buyer_ratio": 1.75, "volume": 8936852,
-                "reason": "Buyers 1.8x Sellers | Q2 GDP Catalyst | Bull Flag Breakout"
-            }
-        ]
+        print("ℹ️ No live quotes met the signal criteria. No candidates will be generated.")
+        return []
 
     # Resolve real Option Contracts (CE or PE) for Top 3 candidates
     resolved_options = []
@@ -263,47 +261,30 @@ def scan_live_market_depth_and_volume(kite, instruments, budget=44000) -> list:
         cand = None
         if kite and instruments and resolve_option_candidate:
             try:
+                now_t = datetime.now(timezone(timedelta(hours=5, minutes=30))).time()
+                is_pre_open = now_t < datetime.strptime("09:15", "%H:%M").time()
                 cand = resolve_option_candidate(
                     kite, instruments, sym, bias,
-                    is_btst=False, account_size=budget, sentiment_score=score
+                    is_btst=False, account_size=500000.0, sentiment_score=score,
+                    pre_open_mode=is_pre_open,
                 )
+                if cand and budget > 0:
+                    lot_sz = int(cand.get("lot_size", 1) or 1)
+                    ltp_val = float(cand.get("ltp", 0.0) or 0.0)
+                    cost_per_lot = lot_sz * ltp_val
+                    if cost_per_lot > 0:
+                        max_lots = max(1, int(budget / cost_per_lot))
+                        lots = min(int(cand.get("recommended_qty", 1)), max_lots)
+                        cand["recommended_qty"] = lots
+                        cand["total_shares"] = lots * lot_sz
+                        cand["capital_needed"] = round(cand["total_shares"] * ltp_val, 2)
+                        cand["max_risk"] = round(cand["total_shares"] * float(cand.get("sl_risk", 0.0)), 2)
             except Exception as e:
                 print(f"Error resolving option for {sym}: {e}")
 
-        # Fallback accurate option parameters if Kite NFO master is offline
         if not cand:
-            lot = FALLBACK_LOT_SIZES.get(sym, 200)
-            spot = item["spot_price"]
-            is_ce = (bias == "BULLISH")
-            opt_type = "CE" if is_ce else "PE"
-
-            # Strike rounding
-            step = 50 if spot > 1000 else (20 if spot > 500 else 10)
-            strike = round(spot / step) * step
-            opt_symbol = f"{sym} {int(strike)} {opt_type}"
-
-            # Estimated premium ~ 2.5% of spot
-            est_ltp = round(spot * 0.025, 2)
-            sl_pts = round(est_ltp * 0.20, 2)
-            sl_price = round(est_ltp - sl_pts, 2)
-            t1_price = round(est_ltp + (sl_pts * 1.8), 2)
-            t2_price = round(est_ltp + (sl_pts * 3.5), 2)
-
-            cand = {
-                "symbol": sym,
-                "option_symbol": opt_symbol,
-                "option_type": opt_type,
-                "spot_price": spot,
-                "ltp": est_ltp,
-                "powerful_sl": sl_price,
-                "sl_risk": sl_pts,
-                "t1": t1_price,
-                "t2": t2_price,
-                "total_shares": lot,
-                "capital_needed": round(est_ltp * lot, 2),
-                "max_risk": round(sl_pts * lot, 2),
-                "score": score
-            }
+            print(f"⚠️ Skipping {sym}: no verified live option contract and quote.")
+            continue
 
         cand["score"] = score
         cand["reason"] = item["reason"]
@@ -354,7 +335,7 @@ def format_telegram_alert(candidates: list, now_str: str) -> str:
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--dry-run", action="store_true", help="Run test scan and send alert now")
+    parser.add_argument("--dry-run", action="store_true", help="Run test scan locally without sending Telegram alerts")
     parser.add_argument("--budget", type=float, default=44000.0, help="Capital budget limit")
     args = parser.parse_args()
 
@@ -371,14 +352,27 @@ def main():
 
     kite = get_kite_client()
     instruments = get_nfo_instruments(kite) if kite else []
-    print(f"Kite Client: {'Connected' if kite else 'Simulated / Pre-Market Mode'}")
+    print(f"Kite Client: {'Connected' if kite else 'Unavailable'}")
+
+    if kite is None:
+        print("No live Kite connection; refusing to generate simulated option signals.")
+        return
 
     # Scan live market depth across all F&O stocks
     candidates = scan_live_market_depth_and_volume(kite, instruments, budget=args.budget)
     print(f"Top Conviction Candidates Selected: {[c['option_symbol'] for c in candidates]}")
 
+    if not candidates:
+        print("No live qualified options found; no Telegram alert sent.")
+        return
+
     # Format Telegram Message
     alert_html = format_telegram_alert(candidates, now_str)
+
+    if args.dry_run:
+        print("\n=== [DRY RUN PREVIEW - NO TELEGRAM SENT] ===")
+        print(alert_html)
+        return
 
     # Dispatch to Portfolio Bot
     success = send_telegram(alert_html)

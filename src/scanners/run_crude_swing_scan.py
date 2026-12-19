@@ -31,7 +31,7 @@ def main():
 
     try:
         insts = kite.instruments("MCX")
-        futures = [i for i in insts if "CRUDEOIL" in i.get("name", "").upper() and i.get("instrument_type"] == "FUT"]
+        futures = [i for i in insts if "CRUDEOIL" in i.get("name", "").upper() and i.get("instrument_type") == "FUT"]
         futures.sort(key=lambda x: str(x.get("expiry", "")))
         if not futures:
             print("No MCX Crude futures found.")

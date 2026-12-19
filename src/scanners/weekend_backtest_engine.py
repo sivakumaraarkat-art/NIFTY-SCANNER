@@ -12,6 +12,7 @@ Usage:
 import sys
 import os
 import json
+import time as time_mod
 import argparse
 from datetime import datetime, timedelta, time
 from pathlib import Path
@@ -41,15 +42,56 @@ from src.scanners.daily_4pm_intraday_summary import reconcile_final_eod_trades
 IST = datetime.now().astimezone().tzinfo
 
 # ──────────────────────────────────────────────────────────────
-# HISTORICAL DATA FETCHER
+# HISTORICAL DATA FETCHER (RATE-LIMITED & CACHED)
 # ──────────────────────────────────────────────────────────────
 
+_LAST_KITE_CALL_TS = 0.0
+_TOKEN_CACHE: Dict[str, Optional[int]] = {}
+_HIST_CACHE: Dict[Tuple[int, str], pd.DataFrame] = {}
+
+
+def _kite_call_with_retry(fn, *args, min_interval: float = 0.40, max_retries: int = 4, **kwargs):
+    """Execute a Kite API call with rate limiting and exponential backoff on 429/Too many requests."""
+    global _LAST_KITE_CALL_TS
+    backoff_schedule = [1.2, 2.5, 5.0, 8.0]
+
+    for attempt in range(max_retries + 1):
+        elapsed = time_mod.monotonic() - _LAST_KITE_CALL_TS
+        if elapsed < min_interval:
+            time_mod.sleep(min_interval - elapsed)
+
+        try:
+            _LAST_KITE_CALL_TS = time_mod.monotonic()
+            return fn(*args, **kwargs)
+        except Exception as e:
+            err_msg = str(e).lower()
+            is_rate_limit = any(k in err_msg for k in ("too many requests", "429", "rate limit"))
+            is_transient = is_rate_limit or any(k in err_msg for k in ("timeout", "timed out", "connection"))
+            if is_transient and attempt < max_retries:
+                wait_s = backoff_schedule[min(attempt, len(backoff_schedule) - 1)]
+                time_mod.sleep(wait_s)
+                continue
+            raise
+
+
 def fetch_historical_5min(kite, instrument_token: int, from_date: datetime, to_date: datetime) -> pd.DataFrame:
-    """Fetch 5-minute historical candles from Zerodha Kite."""
+    """Fetch 5-minute historical candles from Zerodha Kite with per-run caching & rate limit retry."""
+    cache_key = (int(instrument_token), from_date.strftime("%Y-%m-%d"))
+    if cache_key in _HIST_CACHE:
+        return _HIST_CACHE[cache_key]
+
     try:
-        data = kite.historical_data(instrument_token, from_date, to_date, "5minute")
+        data = _kite_call_with_retry(
+            kite.historical_data,
+            instrument_token,
+            from_date,
+            to_date,
+            "5minute",
+            min_interval=0.40,
+        )
         if not data:
-            return pd.DataFrame()
+            _HIST_CACHE[cache_key] = pd.DataFrame()
+            return _HIST_CACHE[cache_key]
         df = pd.DataFrame(data)
         df['date'] = pd.to_datetime(df['date'])
         df.set_index('date', inplace=True)
@@ -60,10 +102,24 @@ def fetch_historical_5min(kite, instrument_token: int, from_date: datetime, to_d
             df.index = df.index.tz_convert('Asia/Kolkata')
         # Filter market hours 09:15-15:30
         df = df.between_time('09:15', '15:30')
+        _HIST_CACHE[cache_key] = df
         return df
     except Exception as e:
         print(f"  ⚠️ Historical fetch error for token {instrument_token}: {e}")
         return pd.DataFrame()
+
+
+def _resolve_instrument_token(kite, key: str) -> Optional[int]:
+    """Resolve and cache Kite instrument_token via kite.quote."""
+    if key in _TOKEN_CACHE:
+        return _TOKEN_CACHE[key]
+    quote = _kite_call_with_retry(kite.quote, [key], min_interval=0.35)
+    if key not in quote:
+        _TOKEN_CACHE[key] = None
+        return None
+    token = quote[key].get("instrument_token")
+    _TOKEN_CACHE[key] = token
+    return token
 
 
 def get_spot_historical_5min(kite, symbol: str, from_date: datetime, to_date: datetime) -> pd.DataFrame:
@@ -78,10 +134,7 @@ def get_spot_historical_5min(kite, symbol: str, from_date: datetime, to_date: da
         else:
             spot_key = f"NSE:{symbol}"
 
-        quote = kite.quote([spot_key])
-        if spot_key not in quote:
-            return pd.DataFrame()
-        token = quote[spot_key].get("instrument_token")
+        token = _resolve_instrument_token(kite, spot_key)
         if not token:
             return pd.DataFrame()
         return fetch_historical_5min(kite, token, from_date, to_date)
@@ -90,14 +143,20 @@ def get_spot_historical_5min(kite, symbol: str, from_date: datetime, to_date: da
         return pd.DataFrame()
 
 
-def get_option_historical_5min(kite, tradingsymbol: str, exchange: str, from_date: datetime, to_date: datetime) -> pd.DataFrame:
+def get_option_historical_5min(
+    kite,
+    tradingsymbol: str,
+    exchange: str,
+    from_date: datetime,
+    to_date: datetime,
+    instrument_token: Optional[int] = None,
+) -> pd.DataFrame:
     """Get 5-min option data for a specific contract."""
     try:
-        key = f"{exchange}:{tradingsymbol}"
-        quote = kite.quote([key])
-        if key not in quote:
-            return pd.DataFrame()
-        token = quote[key].get("instrument_token")
+        token = instrument_token
+        if not token:
+            key = f"{exchange}:{tradingsymbol}"
+            token = _resolve_instrument_token(kite, key)
         if not token:
             return pd.DataFrame()
         return fetch_historical_5min(kite, token, from_date, to_date)
@@ -147,9 +206,10 @@ def simulate_intraday_day(kite, instruments, date: datetime, news_symbols: List,
             opt_type = "CE" if "BULLISH" in sent.upper() else "PE"
 
             today = date.date()
+            sym_upper = sym.upper().replace(" 50", "").replace(" BANK", "").replace("MID SELECT", "").replace(" ", "")
             sym_opts = [
                 i for i in instruments
-                if sym.upper() in (i.get("name", "").upper()) and
+                if i.get("name", "").upper() == sym_upper and
                 i.get("instrument_type") == opt_type and
                 i.get("expiry") and i["expiry"] >= today
             ]
@@ -159,7 +219,7 @@ def simulate_intraday_day(kite, instruments, date: datetime, news_symbols: List,
             expiries = sorted(set(i["expiry"] for i in sym_opts))
             nearest_exp = expiries[0]
             exp_opts = [i for i in sym_opts if i["expiry"] == nearest_exp]
-            strikes = sorted(set(i["strike"] for i in sym_opts))
+            strikes = sorted(set(i["strike"] for i in exp_opts))
             if not strikes:
                 continue
 
@@ -174,7 +234,10 @@ def simulate_intraday_day(kite, instruments, date: datetime, news_symbols: List,
 
             date_start_dt = datetime.combine(date.date(), time(9, 15))
             date_end_dt = datetime.combine(date.date(), time(15, 30))
-            opt_df = get_option_historical_5min(kite, tradingsymbol, exchange, date_start_dt, date_end_dt)
+            opt_df = get_option_historical_5min(
+                kite, tradingsymbol, exchange, date_start_dt, date_end_dt,
+                instrument_token=contract.get("instrument_token"),
+            )
 
             if opt_df.empty:
                 continue
@@ -269,22 +332,13 @@ def simulate_btst_day(kite, instruments, date: datetime, news_symbols: List, mov
             opt_type = "CE" if "BULLISH" in sent.upper() else "PE"
 
             today = date.date()
-            is_index = sym in ["NIFTY", "BANKNIFTY", "SENSEX", "FINNIFTY", "MIDCPNIFTY"]
-
-            if is_index:
-                sym_opts = [
-                    i for i in instruments
-                    if sym.upper().replace(" 50", "").replace(" BANK", "").replace("MID SELECT", "").replace(" ", "") in (i.get("name", "").upper())
-                    and i.get("instrument_type") == opt_type
-                    and i.get("expiry") and i["expiry"] >= today
-                ]
-            else:
-                sym_opts = [
-                    i for i in instruments
-                    if sym.upper() in (i.get("name", "").upper()) and
-                    i.get("instrument_type") == opt_type and
-                    i.get("expiry") and i["expiry"] >= today
-                ]
+            sym_upper = sym.upper().replace(" 50", "").replace(" BANK", "").replace("MID SELECT", "").replace(" ", "")
+            sym_opts = [
+                i for i in instruments
+                if i.get("name", "").upper() == sym_upper
+                and i.get("instrument_type") == opt_type
+                and i.get("expiry") and i["expiry"] >= today
+            ]
 
             if not sym_opts:
                 continue
@@ -307,7 +361,10 @@ def simulate_btst_day(kite, instruments, date: datetime, news_symbols: List, mov
 
             date_start_dt = datetime.combine(date.date(), time(9, 15))
             date_end_dt = datetime.combine(date.date(), time(15, 30))
-            opt_df = get_option_historical_5min(kite, tradingsymbol, exchange, date_start_dt, date_end_dt)
+            opt_df = get_option_historical_5min(
+                kite, tradingsymbol, exchange, date_start_dt, date_end_dt,
+                instrument_token=contract.get("instrument_token"),
+            )
 
             if opt_df.empty:
                 continue
@@ -333,94 +390,6 @@ def simulate_btst_day(kite, instruments, date: datetime, news_symbols: List, mov
             continue
 
     return trades
-
-
-def simulate_single_trade_historical(opt_df: pd.DataFrame, entry_price: float, sl_price: float,
-                                     t1: float, t2: float, sym: str, tradingsymbol: str,
-                                     opt_type: str, date: datetime, lots: int, lot_size: int,
-                                     score: int, sent: str, meta: dict) -> Optional[Dict]:
-    """Simulate a single trade from entry to exit using 5-min historical data."""
-
-    if opt_df.empty:
-        return None
-
-    # Use actual entry from first candle open
-    actual_entry = opt_df.iloc[0]['open']
-
-    # Use provided SL/T1/T2
-    sl = sl_price
-    t1 = t1
-    t2 = t2
-
-    # Simulate minute-by-minute
-    exit_price = actual_entry
-    exit_reason = "NO_EXIT"
-    exit_time = None
-
-    for idx, row in opt_df.iterrows():
-        high, low, close = row['high'], row['low'], row['close']
-        candle_time = idx
-
-        # Check SL hit (conservative: if low <= SL)
-        if low <= sl:
-            exit_price = sl
-            exit_reason = "SL_HIT"
-            exit_time = candle_time
-            break
-
-        # Check T2 hit (conservative: if high >= T2)
-        if high >= t2:
-            exit_price = t2
-            exit_reason = "T2_HIT"
-            exit_time = candle_time
-            break
-
-        # Check T1 hit (if not already hit T2)
-        if high >= t1 and exit_reason != "T2_HIT":
-            if exit_reason == "NO_EXIT":
-                exit_reason = "T1_HIT"
-                exit_price = t1
-                exit_time = candle_time
-                # Don't break - continue to see if T2 or SL hits later
-
-    # EOD square-off at 15:25 if still open
-    if exit_reason == "NO_EXIT":
-        eod_candles = opt_df[opt_df.index.time <= time(15, 25)]
-        if not eod_candles.empty:
-            last_candle = eod_candles.iloc[-1]
-            exit_price = last_candle['close']
-            exit_time = eod_candles.index[-1]
-            exit_reason = "EOD_SQUARE_OFF"
-        else:
-            exit_price = actual_entry
-            exit_time = opt_df.index[-1]
-            exit_reason = "NO_DATA_EOD"
-
-    # Calculate P&L
-    total_qty = lots * lot_size
-    pnl = (exit_price - actual_entry) * total_qty
-    pnl_pct = ((exit_price - actual_entry) / actual_entry * 100) if actual_entry else 0
-
-    return {
-        **{
-            "symbol": sym,
-            "tradingsymbol": tradingsymbol,
-            "option_type": opt_type,
-            "strategy": "BTST",
-            "trade_date": date.strftime("%Y-%m-%d"),
-            "entry_price": round(actual_entry, 2),
-            "exit_price": round(exit_price, 2),
-            "exit_reason": exit_reason,
-            "entry_time": opt_df.index[0].strftime("%H:%M"),
-            "exit_time": exit_time.strftime("%H:%M") if exit_time else None,
-            "pnl": round(pnl, 2),
-            "pnl_pct": round(pnl_pct, 2),
-            "max_risk": round((actual_entry - sl) * total_qty, 2),
-            "score": score,
-            "sentiment_catalyst": sent,
-            "capital_needed": round(actual_entry * total_qty, 2),
-        }
-    }
 
 
 def simulate_single_trade_historical(opt_df: pd.DataFrame, entry_price: float, sl_price: float,
@@ -667,7 +636,7 @@ def generate_excel_report(period_start: datetime, period_end: datetime,
         if all_trades:
             df_all = pd.DataFrame(all_trades)
             cols_order = [
-                "trade_date", "strategy", "symbol", "option_symbol", "option_type",
+                "trade_date", "strategy", "symbol", "tradingsymbol", "option_type",
                 "entry_price", "exit_price", "exit_reason", "entry_time", "exit_time",
                 "pnl", "pnl_pct", "score", "capital_needed", "max_risk"
             ]
@@ -765,6 +734,14 @@ def run_weekend_backtest(days_back: int = 5, test_thresholds_flag: bool = False,
     print(f"📅 Backtest Period: {len(trading_days)} trading days ({start_date.strftime('%d-%b')} to {end_date.strftime('%d-%b-%Y')})")
     print(f"   Trading days: {[d.strftime('%a %d-%b') for d in trading_days]}")
 
+    _HIST_CACHE.clear()
+    _TOKEN_CACHE.clear()
+
+    # Fetch news & movers once before looping through trading days (avoids redundant Kite quote sweeps)
+    log_dir = Path("logs")
+    news_symbols = get_latest_news_symbols(log_dir)
+    movers = get_live_market_movers(kite, instruments, top_n=8)
+
     all_intraday_trades = []
     all_btst_trades = []
 
@@ -773,14 +750,6 @@ def run_weekend_backtest(days_back: int = 5, test_thresholds_flag: bool = False,
         print(f"\n{'='*60}")
         print(f"📅 Processing {trade_date.strftime('%A, %d-%b-%Y')}")
         print(f"{'='*60}")
-
-        # For historical simulation, we need historical news/movers
-        # For now, use current day's news as proxy - in prod, fetch historical
-        log_dir = Path("logs")
-        news_symbols = get_latest_news_symbols(log_dir)
-
-        # Get movers (using current logic)
-        movers = get_live_market_movers(kite, instruments, top_n=8)
 
         # Simulate Intraday
         intraday_trades = simulate_intraday_day(kite, instruments, trade_date, news_symbols, movers, min_score=90, max_daily_trades=10)
