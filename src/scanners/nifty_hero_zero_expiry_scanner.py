@@ -27,7 +27,7 @@ import argparse
 import requests
 from datetime import datetime, date, timedelta
 from pathlib import Path
-from typing import Dict, List, Any, Optional
+from typing import Dict, List, Any, Optional, Union
 from html import escape as html_escape
 from dotenv import load_dotenv
 
@@ -200,10 +200,16 @@ def is_nifty_expiry_day(check_dt: Optional[datetime] = None, target_weekday: int
     return False
 
 
-def resolve_nifty_hero_zero_candidates(kite: Optional[Any], account_size: float = 500000.0, single_best: bool = True, lots: Optional[int] = None) -> List[Dict[str, Any]]:
-    """Scan and resolve live high-conviction NIFTY Hero-Zero option setups from Zerodha Kite."""
+def resolve_nifty_hero_zero_candidates(kite: Optional[Any], account_size: float = 500000.0, single_best: bool = True, lots: Optional[int] = None, verbose: bool = False, include_fallback_status: bool = False) -> Union[List[Dict[str, Any]], tuple[List[Dict[str, Any]], bool]]:
+    """Resolve NIFTY Hero-Zero options, returning candidates by default.
+
+    Set ``include_fallback_status`` for the internal ``(candidates, is_fallback)``
+    result. Synthetic fallback candidates are marked non-tradable and are not
+    intended as live option recommendations.
+    """
     spot_price = 22700.0
     day_open = 22700.0
+    is_fallback = False
     if kite is not None:
         try:
             quote = kite.quote(["NSE:NIFTY 50"])
@@ -279,6 +285,13 @@ def resolve_nifty_hero_zero_candidates(kite: Optional[Any], account_size: float 
             # Quality criteria: premium in sweet spot & active market
             if min_prem <= ltp <= max_prem:
                 if vol <= 0 and ltp > 0:
+                    continue
+                # ── LIQUIDITY GUARD: Reject illiquid NIFTY contracts ──
+                MIN_OI = 100_000
+                MIN_VOL = 500_000
+                if vol < MIN_VOL or oi < MIN_OI:
+                    if verbose:
+                        print(f"   ⚠️ Reject {opt['tradingsymbol']}: vol={vol:,} oi={oi:,} below min (vol>={MIN_VOL:,}, oi>={MIN_OI:,})")
                     continue
 
                 opt_data = dict(opt)
@@ -427,6 +440,7 @@ def resolve_nifty_hero_zero_candidates(kite: Optional[Any], account_size: float 
 
     # Offline / Test Fallback
     if not candidates:
+        is_fallback = True
         atm_strike = round(spot_price / 50.0) * 50.0
         otm_ce_strike = atm_strike + 100.0
         otm_pe_strike = atm_strike - 100.0
@@ -467,8 +481,10 @@ def resolve_nifty_hero_zero_candidates(kite: Optional[Any], account_size: float 
                 "delta": 0.35 if o_type == "CE" else -0.35,
                 "theta": -25.0,
                 "iv": 19.2,
-                "oi": 4500000,
-                "volume": 320000000,
+                "oi": 0,
+                "volume": 0,
+                "is_fallback": True,
+                "is_tradable": False,
             })
 
     if single_best and len(candidates) >= 2:
@@ -491,7 +507,13 @@ def resolve_nifty_hero_zero_candidates(kite: Optional[Any], account_size: float 
                 else:
                     candidates = [cand_pe]
 
-    return candidates[:1] if single_best else candidates[:2]
+    selected = candidates[:1] if single_best else candidates[:2]
+    for candidate in selected:
+        candidate["is_fallback"] = is_fallback
+        candidate["is_tradable"] = not is_fallback
+    if include_fallback_status:
+        return selected, is_fallback
+    return selected
 
 
 def send_nifty_hero_zero_telegram_alert(candidates: List[Dict[str, Any]], time_label: str = "03:05 PM - 03:10 PM Peak Gamma Window"):
@@ -501,6 +523,12 @@ def send_nifty_hero_zero_telegram_alert(candidates: List[Dict[str, Any]], time_l
         return
 
     today_str = f"{datetime.now().strftime('%d-%b-%Y')}"
+    is_synthetic = any(c.get("is_tradable") is False or c.get("is_fallback") is True for c in candidates)
+    header_note = (
+        "SYNTHETIC TEST DATA — NOT TRADABLE"
+        if is_synthetic
+        else "Candidate scan output; setup matches are not trade recommendations."
+    )
     hdr = (
         f"🔥 <b>STAGE 10 — NIFTY HERO-ZERO EXPIRY</b> 🔥\n"
         f"{DIVIDER}\n"
@@ -509,7 +537,7 @@ def send_nifty_hero_zero_telegram_alert(candidates: List[Dict[str, Any]], time_l
         f"⚡ <b>Payoff:</b>  {tg_code('Asymmetric 2x - 5x Payoff')}\n"
         f"🤖 <b>Bot:</b>     {tg_code('@Nifty_stage10_paper_bot')}\n"
         f"{DIVIDER}\n"
-        "<i>Top live algorithmic NIFTY Hero-Zero breakout setups:</i>"
+        f"<i>{html_escape(header_note)}</i>"
     )
     _send_hero_zero_tg(hdr)
     time.sleep(0.3)
@@ -535,27 +563,28 @@ def send_nifty_hero_zero_telegram_alert(candidates: List[Dict[str, Any]], time_l
         oi_str = f"{c.get('oi', 0):,}" if c.get('oi') else "N/A"
         vol_str = f"{c.get('volume', 0):,}" if c.get('volume') else "N/A"
 
+        candidate_title = "SYNTHETIC TEST DATA — NOT TRADABLE" if c.get("is_tradable") is False else "SCAN MATCH — NOT A RECOMMENDATION"
         lines = [
-            f"{icon} <b>#{i} BUY NIFTY {int(strike)} {opt_type} (HERO-ZERO)</b>",
+            f"{icon} <b>#{i} NIFTY {int(strike)} {opt_type} ({candidate_title})</b>",
             f"{DIVIDER}",
             f"⭐ <b>Quality Score:</b> {tg_code(f'{score}/100')}",
             f"🚀 <b>Catalyst:</b>      {tg_code(c['sentiment_catalyst'])}",
             f"📈 <b>Volume:</b>        {tg_code(vol_str)}",
             f"📊 <b>Open Interest:</b> {tg_code(oi_str)}",
             "",
-            "💰 <b>HERO-ZERO TRADE LEVELS</b>",
+            "💰 <b>ILLUSTRATIVE LEVELS — NOT A TRADE INSTRUCTION</b>",
             f"├─ 📊 <b>Spot Price:</b>  {tg_code(tg_money(spot))} (ATM {int(strike)})",
-            f"├─ 🟢 <b>Entry Price:</b> {tg_code(tg_money(entry))} (Live Market)",
-            f"├─ 🛑 <b>Risk SL:</b>     {tg_code(tg_money(sl))} (<b>-{tg_points(sl_pts)} / 50% Cap</b>)",
-            f"├─ 🥇 <b>Target 1:</b>    {tg_code(tg_money(t1))} (<b>+{tg_points(t1_pts)} / +100%</b>)",
-            f"└─ 🚀 <b>Target 2:</b>    {tg_code(tg_money(t2))} (<b>+{tg_points(t2_pts)} / +300%</b>)",
+            f"├─ 🟢 <b>Observed Premium:</b> {tg_code(tg_money(entry))}",
+            f"├─ 🛑 <b>Illustrative SL:</b> {tg_code(tg_money(sl))}",
+            f"├─ 🥇 <b>Illustrative T1:</b> {tg_code(tg_money(t1))}",
+            f"└─ 🚀 <b>Illustrative T2:</b> {tg_code(tg_money(t2))}",
             "",
             "📦 <b>POSITION SIZING & RISK</b>",
             f"├─ 🏷️ <b>Lots:</b>        {tg_code(f'{lots} lots ({lot_sz}/lot = {tot_qty} qty)')}",
             f"├─ 💵 <b>Capital:</b>     {tg_code(tg_money(capital))}",
             f"└─ 🛡️ <b>Max Risk:</b>    {tg_code(tg_money(max_risk))}",
             f"{DIVIDER}",
-            "🔥 <b>V14.7 STRATEGY:</b> <i>Risk small capital for explosive 2x-5x expiry payoff. Book 50% @ T1!</i>",
+            "⚠️ <i>Educational scan output only; verify the live contract, liquidity, and risk independently.</i>",
         ]
 
         _send_hero_zero_tg("\n".join(lines))
@@ -567,11 +596,13 @@ def deploy_automated_nifty_gtt(kite: Any, candidate: Dict[str, Any]) -> Optional
     if not kite:
         return None
     tradingsymbol = candidate.get("option_symbol")
-    if not tradingsymbol:
+    if not tradingsymbol or candidate.get("is_tradable") is False or candidate.get("is_fallback") is True:
+        print("⚠️ Refusing NIFTY GTT: candidate is synthetic or marked non-tradable.")
         return None
 
     exchange = "NFO"
-    product = "MIS"
+    # Kite GTT accepts CNC/NRML, not MIS. Options GTTs require NRML.
+    product = "NRML"
     qty = int(candidate.get("total_shares", 75))
     ltp = float(candidate.get("ltp", 15.0))
 
@@ -585,12 +616,14 @@ def deploy_automated_nifty_gtt(kite: Any, candidate: Dict[str, Any]) -> Optional
 
     try:
         existing_gtts = kite.get_gtts()
-        for g in existing_gtts:
-            cond = g.get("condition", {})
-            if "NIFTY" in cond.get("tradingsymbol", "") and g.get("status") in ["active", "triggered"]:
-                kite.delete_gtt(g.get("id"))
     except Exception as e:
-        print(f"Notice during GTT cleanup: {e}")
+        print(f"⚠️ Refusing NIFTY GTT because existing triggers could not be checked: {e}")
+        return None
+    for g in existing_gtts:
+        cond = g.get("condition", {}) or {}
+        if cond.get("tradingsymbol") == tradingsymbol and g.get("status") in ["active", "triggered"]:
+            print(f"⚠️ Refusing duplicate NIFTY GTT; an active trigger already exists for {tradingsymbol}.")
+            return None
 
     buy_orders = [
         {
@@ -640,7 +673,7 @@ def deploy_automated_nifty_gtt(kite: Any, candidate: Dict[str, Any]) -> Optional
 
 def should_deploy_gtt(args: argparse.Namespace) -> bool:
     """
-    Automated Zerodha GTT runs ONLY at 14:30 (02:30 PM) and 15:05 (03:05 PM) IST.
+    Automated Zerodha GTT runs ONLY at 14:30 (02:30 PM) and 14:55 (02:55 PM) IST.
     All other scan timings (14:00, 15:00, 15:10, etc.) are strictly Telegram alerts only.
     """
     if args.no_gtt:
@@ -671,9 +704,10 @@ def main():
     parser.add_argument("--expiry-day", type=str, default="Tuesday", choices=["Tuesday", "Thursday"], help="NIFTY expiry day")
     parser.add_argument("--both", action="store_true", help="Send both CE and PE (strangle) instead of single best candidate")
     parser.add_argument("--dry-run", action="store_true", help="Print candidates locally without dispatching to Telegram")
-    parser.add_argument("--auto-gtt", action="store_true", help="Force GTT placement regardless of time window (default: 14:30 and 15:05 only)")
+    parser.add_argument("--auto-gtt", action="store_true", help="Force GTT placement regardless of time window (default: 14:30 and 14:55 only)")
     parser.add_argument("--no-gtt", action="store_true", help="Disable automatic Zerodha GTT placement")
-    parser.add_argument("--lots", type=int, default=None, help="Number of lots (default: 2 lots at 14:30, 4 lots at 15:05)")
+    parser.add_argument("--lots", type=int, default=None, help="Number of lots (default: 2 lots at 14:30, 2 lots at 14:55; 4 lots after 15:00)")
+    parser.add_argument("--verbose", action="store_true", help="Print verbose filter diagnostics")
     args = parser.parse_args()
 
     if args.time_slot:
@@ -694,32 +728,53 @@ def main():
     print("==================================================================================")
 
     kite = get_kite_client()
-    candidates = resolve_nifty_hero_zero_candidates(kite, single_best=not args.both, lots=args.lots)
+    candidates, is_fallback = resolve_nifty_hero_zero_candidates(
+        kite,
+        single_best=not args.both,
+        lots=args.lots,
+        verbose=args.verbose,
+        include_fallback_status=True,
+    )
 
     if not candidates:
         print("⚠️ No qualified NIFTY Hero-Zero setups found.")
         return
 
+    gtt_id = None
+    gtt_deployed = False
+
     if args.dry_run:
         print("\n=== [DRY RUN PREVIEW - NIFTY HERO ZERO] ===")
         for i, c in enumerate(candidates, 1):
-            print(f"#{i} {c['symbol']} {int(c['strike'])} {c['option_type']} | Sym: {c['option_symbol']} | Entry: {c['entry_price']} | SL: {c['sl']} | T1: {c['t1']} | T2: {c['t2']} | Catalyst: {c['sentiment_catalyst']}")
+            marker = " [SYNTHETIC — NOT TRADABLE]" if c.get("is_tradable") is False else ""
+            print(f"#{i} {c['symbol']} {int(c['strike'])} {c['option_type']}{marker} | Sym: {c['option_symbol']} | Entry: {c['entry_price']} | SL: {c['sl']} | T1: {c['t1']} | T2: {c['t2']} | Catalyst: {c['sentiment_catalyst']}")
+    elif is_fallback:
+        print("⚠️ Synthetic fallback data only: Telegram alert and GTT suppressed; no tradable contract was resolved.")
     else:
-        print(f"\nDispatches Top {len(candidates)} NIFTY Hero-Zero Setups to @Nifty_stage10_paper_bot...")
+        print(f"\nDispatches Top {len(candidates)} NIFTY scan matches to @Nifty_stage10_paper_bot...")
         send_nifty_hero_zero_telegram_alert(candidates, time_label=time_slot_label)
 
-        # AUTOMATED GTT DEPLOYMENT: Runs ONLY at 14:30 and 15:05 IST!
+        # AUTOMATED GTT DEPLOYMENT: Runs ONLY at configured expiry slots.
         if should_deploy_gtt(args) and candidates:
             primary_candidate = candidates[0]
-            deploy_automated_nifty_gtt(kite, primary_candidate)
+            gtt_id = deploy_automated_nifty_gtt(kite, primary_candidate)
+            gtt_deployed = gtt_id is not None
         else:
-            print("ℹ️ Automated GTT: SKIPPED for this time slot (GTT is restricted to 14:30 & 15:05 IST only). Telegram alert dispatched successfully!")
+            print("ℹ️ Automated GTT: SKIPPED (not an enabled GTT time slot). Alert dispatched.")
 
     log_dir = Path("logs")
     log_dir.mkdir(exist_ok=True)
     log_file = log_dir / f"nifty_hero_zero_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
+    log_payload = {
+        "scan_time": datetime.now().isoformat(),
+        "time_slot": time_slot_label,
+        "gtt_deployed": gtt_deployed,
+        "gtt_id": gtt_id,
+        "is_fallback": is_fallback,
+        "candidates": candidates,
+    }
     with open(log_file, "w", encoding="utf-8") as f:
-        json.dump({"candidates": candidates}, f, indent=2, default=str)
+        json.dump(log_payload, f, indent=2, default=str)
 
     print(f"\n✅ Scan execution logged to: {log_file}")
 
