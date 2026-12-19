@@ -86,7 +86,7 @@ def test_nifty_hero_zero_quality_strike_structure():
         assert c["total_shares"] == c["recommended_qty"] * c["lot_size"]
 
 
-def test_hero_zero_evaluation_target_hit():
+def test_hero_zero_evaluation_target_hit(tmp_path, monkeypatch):
     """Test 3:50 PM evaluation logic when Target 1 and Target 2 are hit."""
     candidate = {
         "symbol": "SENSEX",
@@ -111,7 +111,9 @@ def test_hero_zero_evaluation_target_hit():
             ]
 
     instruments = [{"tradingsymbol": "SENSEX26O2273400CE", "instrument_token": 123456}]
-    ev = evaluate_candidate_performance(candidate, MockKite(), datetime.now(), instruments)
+    import src.scanners.hero_zero_350pm_summary as hz_summary
+    monkeypatch.setattr(hz_summary, "ROOT", tmp_path)  # candle cache goes to a temp folder
+    ev = evaluate_candidate_performance(candidate, MockKite(), datetime(2026, 10, 22, 14, 55), instruments)
 
     assert ev["t1_hit"] is True
     assert ev["t2_hit"] is True
@@ -120,7 +122,7 @@ def test_hero_zero_evaluation_target_hit():
     assert ev["pnl"] > 0, "Trade must be profitable when T1 and T2 hit"
 
 
-def test_hero_zero_evaluation_stop_loss():
+def test_hero_zero_evaluation_stop_loss(tmp_path, monkeypatch):
     """Test 3:50 PM evaluation logic when Stop Loss is hit."""
     candidate = {
         "symbol": "SENSEX",
@@ -142,7 +144,9 @@ def test_hero_zero_evaluation_stop_loss():
             ]
 
     instruments = [{"tradingsymbol": "SENSEX26O2273000PE", "instrument_token": 123457}]
-    ev = evaluate_candidate_performance(candidate, MockKiteSL(), datetime.now(), instruments)
+    import src.scanners.hero_zero_350pm_summary as hz_summary
+    monkeypatch.setattr(hz_summary, "ROOT", tmp_path)
+    ev = evaluate_candidate_performance(candidate, MockKiteSL(), datetime(2026, 10, 22, 14, 55), instruments)
 
     assert ev["t1_hit"] is False
     assert ev["sl_hit"] is True
