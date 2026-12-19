@@ -117,3 +117,28 @@ def test_summary_message_separates_real_and_paper():
     text = hero_zero_cards.render_summary("SENSEX", [live, paper], "Thu 17 Dec 2026")
     assert "Real trades" in text and "Alerts graded on paper" in text
     assert "SENSEX 83800CE" in text and "bought 14:41" in text and "alert 15:05" in text
+
+
+def test_kite_candles_are_saved_and_reused_after_expiry(tmp_path, monkeypatch):
+    monkeypatch.setattr(summary, "ROOT", tmp_path)
+    day = date(2026, 1, 6)
+    bars = [{"date": datetime(2026, 1, 6, 14, m), "open": 10, "high": 11, "low": 9, "close": 10.5, "volume": 100}
+            for m in range(0, 60)]
+
+    class Kite:
+        calls = 0
+
+        def historical_data(self, token, start, end, interval):
+            Kite.calls += 1
+            assert interval == "minute" and start.hour == 9 and end.hour == 15
+            return bars
+
+    first = summary.kite_minute_candles(Kite(), "SENSEX26106 83800CE".replace(" ", ""), 123, day, datetime(2026, 1, 6, 14, 30))
+    assert len(first) == 30 and Kite.calls == 1
+
+    class ExpiredKite:
+        def historical_data(self, *a):
+            raise AssertionError("must not call Kite: Kite rejects expired tokens")
+
+    again = summary.kite_minute_candles(ExpiredKite(), "SENSEX2610683800CE", None, day)
+    assert len(again) == 60 and again[0]["date"] == datetime(2026, 1, 6, 14, 0)

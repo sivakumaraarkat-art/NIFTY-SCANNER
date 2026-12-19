@@ -145,6 +145,55 @@ def find_today_hero_zero_log(symbol_filter: str = "AUTO", target_date: Optional[
     return unique_files[0]
 
 
+# ──────────────────────────────────────────────────────────────
+# Zerodha minute candles, saved the same day
+# ──────────────────────────────────────────────────────────────
+# Kite's historical API answers "invalid token" once an option has expired, so expiry-day candles
+# can only be fetched that afternoon. Every contract graded at 15:50 is saved here (whole session,
+# 09:15-15:30) and any later re-run reads the saved Zerodha candles instead of calling Kite.
+def _candle_file(day: date) -> Path:
+    return ROOT / "logs" / f"hero_zero_candles_{day.strftime('%Y%m%d')}.json"
+
+
+def _naive(dt: Any) -> datetime:
+    dt = dt if isinstance(dt, datetime) else datetime.fromisoformat(str(dt))
+    return dt.replace(tzinfo=None)
+
+
+def kite_minute_candles(kite: Optional[Any], symbol: str, token: Optional[int], day: date,
+                        start: Optional[datetime] = None) -> List[Dict[str, Any]]:
+    """Minute candles for one contract on one day from Zerodha Kite, cached on disk; sliced from ``start``."""
+    path = _candle_file(day)
+    store: Dict[str, Any] = {}
+    if path.exists():
+        try:
+            store = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            store = {}
+    rows = store.get(symbol)
+    if rows is None and kite is not None and token:
+        session_open = datetime.combine(day, datetime.min.time()).replace(hour=9, minute=15)
+        try:
+            fetched = kite.historical_data(token, session_open, session_open.replace(hour=15, minute=30), "minute") or []
+        except Exception as exc:  # noqa: BLE001
+            print(f"⚠️ [Kite historical] {symbol}: {type(exc).__name__}: {str(exc)[:80]}")
+            fetched = []
+        if fetched:
+            rows = [{"date": _naive(c["date"]).isoformat(), "open": c["open"], "high": c["high"],
+                     "low": c["low"], "close": c["close"], "volume": c.get("volume", 0)} for c in fetched]
+            store[symbol] = {"token": token, "source": "zerodha_kite_historical", "candles": rows}
+            path.parent.mkdir(exist_ok=True)
+            path.write_text(json.dumps(store), encoding="utf-8")
+            rows = store[symbol]
+    if not rows:
+        return []
+    candles = [dict(c, date=_naive(c["date"])) for c in rows["candles"]]
+    if start is not None:
+        start = _naive(start)
+        candles = [c for c in candles if c["date"] >= start]
+    return candles
+
+
 def evaluate_candidate_performance(
     c: Dict[str, Any],
     kite: Optional[Any],
@@ -199,31 +248,12 @@ def evaluate_candidate_performance(
                 inst_token = m.get("instrument_token")
                 opt_sym = m.get("tradingsymbol", opt_sym)
 
-    candles = []
-    if kite is not None and inst_token:
-        try:
-            # Query candles from scan_time minus 5 minutes to 15:30 (clamped safely to trading hours)
-            market_open = datetime.combine(scan_time.date(), datetime.min.time()) + timedelta(hours=9, minutes=15)
-            market_close = datetime.combine(scan_time.date(), datetime.min.time()) + timedelta(hours=15, minutes=30)
-
-            from_hour = scan_time.hour
-            from_min = max(0, scan_time.minute - 5)
-            if from_hour > 15 or (from_hour == 15 and from_min >= 29):
-                from_hour = 14
-                from_min = 0
-
-            from_dt = datetime.combine(scan_time.date(), datetime.min.time()) + timedelta(hours=from_hour, minutes=from_min)
-            if from_dt < market_open:
-                from_dt = market_open
-            to_dt = market_close
-
-            if from_dt < to_dt:
-                fetched = kite.historical_data(inst_token, from_dt, to_dt, "minute")
-                if fetched:
-                    candles = fetched
-                    candles_count = len(candles)
-        except Exception as e:
-            print(f"⚠️ [KiteConnect] Could not fetch minute candles for {opt_sym}: {e}")
+    # Candles from 5 minutes before the alert (session times only) to 15:30, from Zerodha Kite / the same-day cache
+    from_dt = _naive(scan_time) - timedelta(minutes=5)
+    if from_dt.time() >= datetime.strptime("15:29", "%H:%M").time():
+        from_dt = from_dt.replace(hour=14, minute=0)
+    candles = kite_minute_candles(kite, opt_sym, inst_token, scan_time.date(), from_dt)
+    candles_count = len(candles)
 
     have_quote = False
     # Fallback to quote if no historical candles available
@@ -448,17 +478,13 @@ def evaluate_real_fill(fill: Dict[str, Any], kite: Optional[Any], instruments: L
     inst = next((i for i in instruments if i.get("tradingsymbol") == sym), {})
     lot = int(inst.get("lot_size") or 1)
     peak, low, last = entry, entry, entry
-    if kite is not None and inst.get("instrument_token") and fill.get("buy_time"):
-        start = fill["buy_time"].replace(tzinfo=None, second=0, microsecond=0)
-        try:
-            candles = kite.historical_data(inst["instrument_token"], start,
-                                           start.replace(hour=15, minute=30), "minute") or []
-            if candles:
-                peak = max(float(c["high"]) for c in candles)
-                low = min(float(c["low"]) for c in candles)
-                last = float(candles[-1]["close"])
-        except Exception as exc:  # noqa: BLE001
-            print(f"⚠️ Could not fetch candles for {sym}: {type(exc).__name__}")
+    if fill.get("buy_time"):
+        start = _naive(fill["buy_time"]).replace(second=0, microsecond=0)
+        candles = kite_minute_candles(kite, sym, inst.get("instrument_token"), start.date(), start)
+        if candles:
+            peak = max(float(c["high"]) for c in candles)
+            low = min(float(c["low"]) for c in candles)
+            last = float(candles[-1]["close"])
     open_qty = buy_qty - sell_qty
     realised = (sell_avg - entry) * sell_qty if sell_avg is not None else 0.0
     unrealised = (last - entry) * open_qty
@@ -573,6 +599,16 @@ def main():
             except Exception as exc:  # noqa: BLE001
                 print(f"⚠️ Could not load instruments: {type(exc).__name__}")
         evaluations = [evaluate_real_fill(f, kite, instruments) for f in fills.values()]
+        if not fills and target_dt != datetime.now().date():
+            # Zerodha only lists today's orders: reuse the real fills saved by that day's 15:50 run.
+            saved = ROOT / "logs" / f"hero_zero_summary_{index.lower()}_{target_dt.strftime('%Y%m%d')}.json"
+            if saved.exists():
+                try:
+                    old = json.loads(saved.read_text(encoding="utf-8")).get("evaluations", [])
+                    evaluations = [e for e in old if e.get("source") == "LIVE"]
+                    fills = {e["option_symbol"]: e for e in evaluations}
+                except (OSError, json.JSONDecodeError, KeyError):
+                    pass
         for c in alerts:
             if c["option_symbol"] in fills:
                 continue  # graded on the real fill above
