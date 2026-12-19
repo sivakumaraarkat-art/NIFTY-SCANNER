@@ -79,28 +79,11 @@ except ImportError:
 # ──────────────────────────────────────────────────────────────
 def load_nse_holidays() -> set:
     """Load official NSE trading holidays from trader-in/holidays.json with 2026 fallback."""
-    holidays = set()
-    h_path = ROOT / "trader-in" / "holidays.json"
-    if h_path.exists():
-        try:
-            data = json.loads(h_path.read_text(encoding="utf-8"))
-            for item in data.get("CM", []):
-                td = item.get("tradingDate")
-                if td:
-                    holidays.add(datetime.strptime(td, "%d-%b-%Y").date())
-        except Exception:
-            pass
-    if not holidays:
-        holidays = {
-            datetime(2026, 1, 15).date(), datetime(2026, 1, 26).date(),
-            datetime(2026, 3, 3).date(),  datetime(2026, 3, 26).date(),
-            datetime(2026, 3, 31).date(), datetime(2026, 4, 14).date(),
-            datetime(2026, 5, 1).date(),  datetime(2026, 5, 28).date(),
-            datetime(2026, 10, 2).date(), datetime(2026, 10, 20).date(),
-            datetime(2026, 11, 10).date(), datetime(2026, 11, 24).date(),
-            datetime(2026, 12, 25).date(),
-        }
-    return holidays
+    try:
+        from src.scanners import nse_holidays
+    except ImportError:  # run from src/scanners
+        import nse_holidays  # type: ignore[no-redef]
+    return nse_holidays.load_nse_holidays()
 
 
 def is_trading_day() -> bool:

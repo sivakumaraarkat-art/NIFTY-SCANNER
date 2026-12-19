@@ -128,25 +128,11 @@ def get_default_time_slot_label() -> str:
 
 def load_nse_holidays() -> set[date]:
     """Load official NSE trading holidays from trader-in/holidays.json."""
-    holidays = set()
-    h_path = ROOT / "trader-in" / "holidays.json"
-    if h_path.exists():
-        try:
-            data = json.loads(h_path.read_text(encoding="utf-8"))
-            for item in data.get("CM", []):
-                td = item.get("tradingDate")
-                if td:
-                    holidays.add(datetime.strptime(td, "%d-%b-%Y").date())
-        except Exception:
-            pass
-    # Built-in fallback
-    if not holidays:
-        holidays = {
-            date(2026, 1, 26), date(2026, 3, 3), date(2026, 3, 31),
-            date(2026, 4, 14), date(2026, 5, 1), date(2026, 10, 20),
-            date(2026, 11, 10), date(2026, 11, 24), date(2026, 12, 25)
-        }
-    return holidays
+    try:
+        from src.scanners import nse_holidays
+    except ImportError:  # run from src/scanners
+        import nse_holidays  # type: ignore[no-redef]
+    return nse_holidays.load_nse_holidays()
 
 
 def is_nifty_expiry_day(check_dt: Optional[datetime] = None, target_weekday: int = 1) -> bool:

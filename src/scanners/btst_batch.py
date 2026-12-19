@@ -113,32 +113,17 @@ def record_delivery(path, batch, candidate, delivered):
 
 
 def _load_nse_holidays(log_dir=None):
-    holidays = set()
+    try:
+        from src.scanners import nse_holidays
+    except ImportError:  # run from src/scanners
+        import nse_holidays  # type: ignore[no-redef]
     candidates = [
         Path(__file__).resolve().parents[2] / "trader-in" / "holidays.json",
         Path("/home/ubuntu/NiftyScanner/STOCK_SWING_V1_updated/trader-in/holidays.json"),
     ]
     if log_dir:
         candidates.insert(0, Path(log_dir).parent / "trader-in" / "holidays.json")
-    for h_path in candidates:
-        if h_path.exists():
-            try:
-                data = json.loads(h_path.read_text(encoding="utf-8"))
-                for item in data.get("CM", []):
-                    td = item.get("tradingDate")
-                    if td:
-                        holidays.add(datetime.strptime(td, "%d-%b-%Y").date())
-                if holidays:
-                    return holidays
-            except Exception:
-                pass
-    return {
-        date(2026, 1, 15), date(2026, 1, 26), date(2026, 3, 3),
-        date(2026, 3, 26), date(2026, 3, 31), date(2026, 4, 14),
-        date(2026, 5, 1), date(2026, 5, 28), date(2026, 10, 2),
-        date(2026, 10, 20), date(2026, 11, 10), date(2026, 11, 24),
-        date(2026, 12, 25),
-    }
+    return nse_holidays.load_nse_holidays(candidates)
 
 
 def previous_weekday(today, log_dir=None):

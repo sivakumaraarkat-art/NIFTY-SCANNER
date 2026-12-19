@@ -90,18 +90,11 @@ NSE_HOLIDAYS_2026 = {
 }
 
 def load_nse_holidays() -> set:
-    holidays = set()
-    h_path = ROOT / "trader-in" / "holidays.json"
-    if h_path.exists():
-        try:
-            data = json.loads(h_path.read_text(encoding="utf-8"))
-            for item in data.get("CM", []):
-                td = item.get("tradingDate")
-                if td:
-                    holidays.add(datetime.strptime(td, "%d-%b-%Y").date())
-        except Exception:
-            pass
-    return holidays or NSE_HOLIDAYS_2026
+    try:
+        from src.scanners import nse_holidays
+    except ImportError:  # run from src/scanners
+        import nse_holidays  # type: ignore[no-redef]
+    return nse_holidays.load_nse_holidays()
 
 
 def is_trading_day(target_date: date) -> bool:
