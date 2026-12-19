@@ -21,6 +21,8 @@ import sys
 import os
 import argparse
 import json
+import math
+import re
 import datetime
 from pathlib import Path
 from dotenv import load_dotenv
@@ -42,7 +44,7 @@ from telegram_alerts import tg_ui as ui  # noqa: E402
 STATE_FILE = ROOT / "database" / "gtt_sentinel_state.json"
 
 # ─── HERO ZERO INDEX OPTIONS PROFILES ───
-# These use Hero Zero logic: SL = min 8pts absolute, T1 = 2x, T2 = 4x
+# These use Hero Zero logic: SL = -50% of the fill, T1 = 2x (order), T2 = 4x (tracked)
 HERO_ZERO_INDEX_OPTIONS = {
     "NIFTY",
     "BANKNIFTY",
@@ -56,6 +58,41 @@ TARGET_PROFILES = {
     "GALLANTT":   {"target": 592.00, "sl": 516.90},
     "VTL":        {"target": 581.20, "sl": 515.80},
 }
+
+
+# Index option symbols look like NIFTY26D2225750CE / SENSEX26DEC84000PE: the index name, then the
+# 2-digit year, expiry code, strike and CE/PE. Anchoring the name stops NIFTYBEES (an ETF) or any other
+# symbol that merely contains "NIFTY" from being treated as a Hero-Zero option.
+_HERO_ZERO_RE = re.compile(r"^(" + "|".join(sorted(HERO_ZERO_INDEX_OPTIONS, key=len, reverse=True))
+                           + r")\d{2}[0-9A-Z]{1,3}\d+(\.\d+)?(CE|PE)$")
+OPTION_TICK = 0.05
+HERO_ZERO_SL_FRACTION = 0.50       # same -50% stop the Hero-Zero alert card shows
+HERO_ZERO_MIN_RISK = 0.50          # stop is always at least Rs0.50 below the fill
+HERO_ZERO_SL_LIMIT_GAP = 0.10      # stop-leg limit sits 10% (min Rs0.50) under the trigger so it fills in a fast fall
+
+
+def is_hero_zero_option(sym: str) -> bool:
+    return bool(_HERO_ZERO_RE.match(str(sym).upper()))
+
+
+def _tick_down(x: float) -> float:
+    return max(OPTION_TICK, math.floor(round(x / OPTION_TICK, 6)) * OPTION_TICK)
+
+
+def _tick_up(x: float) -> float:
+    return math.ceil(round(x / OPTION_TICK, 6)) * OPTION_TICK
+
+
+def hero_zero_exit_levels(avg: float):
+    """(stop trigger, stop limit, target 2x, tracked 4x), all on the 0.05 tick.
+
+    The old rule took min(50%, fill - Rs8), which gave -63% at a Rs12.75 fill and a Rs0 stop
+    at or below Rs8: no protection at all on most SENSEX entries."""
+    sl = _tick_down(min(avg * (1 - HERO_ZERO_SL_FRACTION), avg - HERO_ZERO_MIN_RISK))
+    sl_limit = _tick_down(sl - max(HERO_ZERO_MIN_RISK, sl * HERO_ZERO_SL_LIMIT_GAP))
+    target = _tick_up(avg * 2.0)
+    t2 = _tick_up(avg * 4.0)
+    return round(sl, 2), round(sl_limit, 2), round(target, 2), round(t2, 2)
 
 
 def get_kite_client():
@@ -148,7 +185,7 @@ def render_oco_failed(sym, qty, avg, sl, target, error):
         ui.footer())
 
 
-def check_and_attach_oco(kite, verbose=False):
+def check_and_attach_oco(kite, verbose=False, hero_zero_only=False):
     state = load_state()
     attached = state.get("attached_ocos", {})
 
@@ -190,6 +227,8 @@ def check_and_attach_oco(kite, verbose=False):
         # Only process long equity positions
         if qty <= 0:
             continue
+        if hero_zero_only and not is_hero_zero_option(sym):
+            continue
 
         # GTT orders require NRML or CNC product type (MIS is not supported by Zerodha GTT)
         product = "NRML" if product == "MIS" else product
@@ -202,44 +241,23 @@ def check_and_attach_oco(kite, verbose=False):
 
         # Check if this is a monitored target
         profile = TARGET_PROFILES.get(sym)
+        is_hero_zero = is_hero_zero_option(sym)
+        t2 = None
         if profile:
             target = profile["target"]
             sl = profile["sl"]
+            sl_limit = round(max(0.05, sl - 0.50), 2)
+        elif is_hero_zero:
+            sl, sl_limit, target, t2 = hero_zero_exit_levels(avg_price)
         else:
-            # Check if Hero Zero index option
-            base_sym = sym.replace("CE", "").replace("PE", "")
-            # Extract base symbol (NIFTY, BANKNIFTY, SENSEX, etc.)
-            for idx in HERO_ZERO_INDEX_OPTIONS:
-                if idx in sym:
-                    # Hero Zero logic: SL = max 50% premium OR min 8pts absolute
-                    # T1 = 2x entry, T2 = 4x entry
-                    sl_pct = round(avg_price * 0.50, 2)
-                    sl_abs = round(avg_price - 8.0, 2)
-                    sl = min(sl_pct, sl_abs)  # Wider SL (lower price)
-                    target = round(avg_price * 2.0, 2)  # 2x
-                    t2 = round(avg_price * 4.0, 2)    # 4x
-                    print(f"   🏛️ HERO ZERO MODE: {sym} | SL: {sl:.2f} (min 8pts) | T1: {target:.2f} (2x) | T2: {t2:.2f} (4x)")
-                    # Use target for OCO leg 1, we'll add T2 as second leg
-                    break
-            else:
-                # Default fallback: 10% target, 3.5% SL
-                target = round(avg_price * 1.10, 1)
-                sl = round(avg_price * 0.965, 1)
-
-        sl_limit = round(max(0.05, sl - 0.50), 2)
-
-        # Detect Hero Zero index option
-        is_hero_zero = False
-        t2 = None
-        for idx in HERO_ZERO_INDEX_OPTIONS:
-            if idx in sym:
-                is_hero_zero = True
-                t2 = round(avg_price * 4.0, 2)  # T2 = 4x entry
-                break
+            # Default fallback: 10% target, 3.5% SL
+            target = round(avg_price * 1.10, 1)
+            sl = round(avg_price * 0.965, 1)
+            sl_limit = round(max(0.05, sl - 0.50), 2)
 
         print(f"\n🚨 NEW FILL DETECTED: {sym} (Qty: {qty} @ ₹{avg_price:.2f})")
         if is_hero_zero:
-            print(f"   🏛️ HERO ZERO MODE: SL ₹{sl:.2f} (min 8pts) | T1 ₹{target:.2f} (2x) | T2 ₹{t2:.2f} (4x)")
+            print(f"   🏛️ HERO ZERO MODE: SL ₹{sl:.2f} (-50%, limit ₹{sl_limit:.2f}) | T1 ₹{target:.2f} (2x) | T2 ₹{t2:.2f} (4x, tracked)")
         else:
             print(f"   • Attaching OCO Stop Loss @ ₹{sl:.2f} | Target @ ₹{target:.2f}...")
 
@@ -290,11 +308,29 @@ def check_and_attach_oco(kite, verbose=False):
             send_telegram(render_oco_failed(sym, qty, avg_price, sl, target, ex))
 
 
+def expiry_indices_today(now=None):
+    """Indices whose weekly expiry is today, using the same holiday-shift rules as the Hero-Zero cron wrapper."""
+    try:
+        from src.scanners.run_hero_zero_smart import is_nifty_expiry_day, is_sensex_expiry_day
+    except ImportError:
+        from run_hero_zero_smart import is_nifty_expiry_day, is_sensex_expiry_day  # type: ignore[no-redef]
+    now = now or datetime.datetime.now()
+    return [name for name, check in (("NIFTY", is_nifty_expiry_day), ("SENSEX", is_sensex_expiry_day))
+            if check(now)[0]]
+
+
 def main():
     parser = argparse.ArgumentParser(description="GTT Fill Sentinel")
     parser.add_argument("--test", action="store_true", help="Verbose test mode")
     parser.add_argument("--cron", action="store_true", help="Silent cron mode")
+    parser.add_argument("--hero-zero-only", action="store_true",
+                        help="Expiry-afternoon mode: run only on a NIFTY/SENSEX expiry day and only protect index options")
     args = parser.parse_args()
+
+    if args.hero_zero_only:
+        today_expiries = expiry_indices_today()
+        if not today_expiries:
+            return
 
     verbose = args.test or not args.cron
     if verbose:
@@ -311,7 +347,7 @@ def main():
             print(f"❌ Kite connection error: {e}")
         return
 
-    check_and_attach_oco(kite, verbose=verbose)
+    check_and_attach_oco(kite, verbose=verbose, hero_zero_only=args.hero_zero_only)
 
     if verbose:
         print("=" * 70)

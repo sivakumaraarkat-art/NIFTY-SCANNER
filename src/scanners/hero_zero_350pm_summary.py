@@ -12,6 +12,7 @@ Dedicated 03:50 PM Hero-Zero Expiry Performance Summary & Audit
 
 from __future__ import annotations
 
+import re
 import sys
 import io
 if sys.platform == "win32":
@@ -39,6 +40,10 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 from telegram_alerts import tg_ui as ui  # noqa: E402
 from telegram_alerts import hero_zero_cards as hz_cards  # noqa: E402
+try:
+    from src.scanners import strategy_rules as rules  # noqa: E402
+except ImportError:
+    import strategy_rules as rules  # type: ignore[no-redef]  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
@@ -220,6 +225,7 @@ def evaluate_candidate_performance(
         except Exception as e:
             print(f"⚠️ [KiteConnect] Could not fetch minute candles for {opt_sym}: {e}")
 
+    have_quote = False
     # Fallback to quote if no historical candles available
     if not candles and kite is not None:
         try:
@@ -232,6 +238,7 @@ def evaluate_candidate_performance(
                 q_high = float(ohlc.get("high", ltp) or ltp)
                 q_low = float(ohlc.get("low", ltp) or ltp)
                 if q_high > 0:
+                    have_quote = True
                     peak_high = max(peak_high, q_high)
                     min_low = min(min_low, q_low)
                     settlement_price = ltp
@@ -329,6 +336,9 @@ def evaluate_candidate_performance(
         else:
             outcome = "⏱️ EXPIRED AT 3:30 PM SETTLEMENT"
             status_icon = "📉 ⏳"
+    elif not have_quote:
+        outcome = "NO PRICE DATA"
+        status_icon = "❔"
     else:
         # Fallback simulation if no candle data available
         if peak_high >= t2:
@@ -384,7 +394,119 @@ def evaluate_candidate_performance(
         "status_icon": status_icon,
         "pnl": round(pnl, 2),
         "pnl_pct": pnl_pct,
+        "no_data": not candles and not have_quote,
     }
+
+
+# ──────────────────────────────────────────────────────────────
+# Real fills: grade what Zerodha actually executed, not the alert
+# ──────────────────────────────────────────────────────────────
+def _hz_option(sym: str, index: str) -> bool:
+    return bool(re.match(rf"^{index}\d{{2}}[0-9A-Z]{{1,3}}\d+(\.\d+)?(CE|PE)$", str(sym).upper()))
+
+
+def _order_time(o: Dict[str, Any]) -> Optional[datetime]:
+    for k in ("exchange_timestamp", "order_timestamp"):
+        v = o.get(k)
+        if v:
+            try:
+                return v if isinstance(v, datetime) else datetime.fromisoformat(str(v))
+            except ValueError:
+                continue
+    return None
+
+
+def collect_real_fills(orders: List[Dict[str, Any]], index: str) -> Dict[str, Dict[str, Any]]:
+    """Group today's executed index-option orders by contract: bought qty/avg/time and sold qty/avg/time."""
+    out: Dict[str, Dict[str, Any]] = {}
+    for o in orders or []:
+        sym = o.get("tradingsymbol", "")
+        if o.get("status") != "COMPLETE" or not _hz_option(sym, index):
+            continue
+        qty = int(o.get("filled_quantity") or o.get("quantity") or 0)
+        px = float(o.get("average_price") or 0)
+        if qty <= 0 or px <= 0:
+            continue
+        side = "buy" if o.get("transaction_type") == "BUY" else "sell"
+        f = out.setdefault(sym, {"option_symbol": sym, "exchange": o.get("exchange", ""),
+                                 "buy_qty": 0, "buy_value": 0.0, "buy_time": None,
+                                 "sell_qty": 0, "sell_value": 0.0, "sell_time": None})
+        f[f"{side}_qty"] += qty
+        f[f"{side}_value"] += qty * px
+        t = _order_time(o)
+        if t and (f[f"{side}_time"] is None or (side == "buy" and t < f["buy_time"]) or (side == "sell" and t > f["sell_time"])):
+            f[f"{side}_time"] = t
+    return {k: v for k, v in out.items() if v["buy_qty"] > 0}
+
+
+def evaluate_real_fill(fill: Dict[str, Any], kite: Optional[Any], instruments: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Actual result of a filled Hero-Zero trade: realised on the shares sold, the rest at the last price."""
+    sym = fill["option_symbol"]
+    buy_qty, sell_qty = fill["buy_qty"], min(fill["sell_qty"], fill["buy_qty"])
+    entry = fill["buy_value"] / buy_qty
+    sell_avg = fill["sell_value"] / fill["sell_qty"] if fill["sell_qty"] else None
+    inst = next((i for i in instruments if i.get("tradingsymbol") == sym), {})
+    lot = int(inst.get("lot_size") or 1)
+    peak, low, last = entry, entry, entry
+    if kite is not None and inst.get("instrument_token") and fill.get("buy_time"):
+        start = fill["buy_time"].replace(tzinfo=None, second=0, microsecond=0)
+        try:
+            candles = kite.historical_data(inst["instrument_token"], start,
+                                           start.replace(hour=15, minute=30), "minute") or []
+            if candles:
+                peak = max(float(c["high"]) for c in candles)
+                low = min(float(c["low"]) for c in candles)
+                last = float(candles[-1]["close"])
+        except Exception as exc:  # noqa: BLE001
+            print(f"⚠️ Could not fetch candles for {sym}: {type(exc).__name__}")
+    open_qty = buy_qty - sell_qty
+    realised = (sell_avg - entry) * sell_qty if sell_avg is not None else 0.0
+    unrealised = (last - entry) * open_qty
+    pnl = realised + unrealised
+    if sell_qty >= buy_qty:
+        outcome = f"SOLD {sell_avg:.2f}" + (f" {fill['sell_time'].strftime('%H:%M')}" if fill.get("sell_time") else "")
+    elif sell_qty:
+        outcome = f"PART SOLD {sell_qty}/{buy_qty}, rest at {last:.2f}"
+    else:
+        outcome = f"HELD TO CLOSE {last:.2f}"
+    exch = fill.get("exchange") or ("BFO" if sym.startswith("SENSEX") else "NFO")
+    charges = rules.option_round_trip_charges(entry, sell_avg if sell_qty else last, buy_qty, exch)
+    return {
+        "source": "LIVE", "symbol": "SENSEX" if sym.startswith("SENSEX") else "NIFTY",
+        "option_symbol": sym, "entry_price": round(entry, 2), "fill_time": fill["buy_time"].strftime("%H:%M") if fill.get("buy_time") else None,
+        "exit_price": round(sell_avg, 2) if sell_avg is not None else None, "lot_size": lot,
+        "recommended_qty": buy_qty // lot if lot else buy_qty, "total_shares": buy_qty, "capital": entry * buy_qty,
+        "peak_high": peak, "min_low": low, "settlement_price": last,
+        "max_gain_pct": round((peak - entry) / entry * 100, 1) if entry else 0.0,
+        "t1_hit": False, "t2_hit": False, "sl_hit": False, "runner_be_hit": False,
+        "outcome": outcome, "pnl": round(pnl, 2), "charges": charges, "net_pnl": round(pnl - charges, 2),
+        "pnl_pct": round(pnl / (entry * buy_qty) * 100, 1) if entry else 0.0,
+    }
+
+
+def load_day_alerts(index: str, target_date: date) -> List[Dict[str, Any]]:
+    """Every distinct contract alerted for this index today, each with its own alert time (first alert wins)."""
+    seen: Dict[str, Dict[str, Any]] = {}
+    files = []
+    for d in {ROOT / "logs", Path("logs").resolve()}:
+        if d.exists():
+            files.extend(d.glob(f"{index.lower()}_hero_zero_{target_date.strftime('%Y%m%d')}_*.json"))
+    for f in sorted(set(files)):
+        try:
+            data = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if data.get("is_fallback"):
+            continue
+        try:
+            at = datetime.fromisoformat(str(data.get("scan_time")))
+        except ValueError:
+            at = datetime.fromtimestamp(f.stat().st_mtime)
+        for c in data.get("candidates", []):
+            sym = c.get("option_symbol")
+            if sym and sym not in seen:
+                seen[sym] = dict(c, _alert_time=at, _gtt=bool(data.get("gtt_deployed")))
+    return sorted(seen.values(), key=lambda c: c["_alert_time"])
 
 
 def send_hero_zero_summary_telegram(
@@ -426,56 +548,52 @@ def main():
     print(f"📅 Target Date: {target_dt.strftime('%d-%b-%Y (%A)')}")
     print("==================================================================================")
 
-    log_path = find_today_hero_zero_log(symbol_filter=args.symbol, target_date=target_dt)
-    if not log_path or not log_path.exists():
-        print(f"⚠️ No Hero-Zero scan log found for date {target_dt} under logs/.")
-        return
-
-    print(f"📂 Found Hero-Zero scan log: {log_path.name}")
-    with open(log_path, "r", encoding="utf-8") as f:
-        log_data = json.load(f)
-
-    candidates = log_data.get("candidates", [])
-    if not candidates:
-        print("⚠️ No candidates present in log file.")
-        return
-
+    indices = ["NIFTY", "SENSEX"] if args.symbol == "AUTO" else [args.symbol]
     kite = get_kite_client()
-    exchange_instruments = []
-    if kite is not None:
+    orders: List[Dict[str, Any]] = []
+    if kite is not None and target_dt == datetime.now().date():
         try:
-            is_sensex = "sensex" in log_path.name.lower()
-            exch = "BFO" if is_sensex else "NFO"
-            exchange_instruments = kite.instruments(exch)
-        except Exception as e:
-            print(f"⚠️ Could not load exchange instruments: {e}")
+            orders = kite.orders() or []
+        except Exception as exc:  # noqa: BLE001
+            print(f"⚠️ Could not read today's Zerodha orders ({type(exc).__name__}); grading alerts only.")
+    elif target_dt != datetime.now().date():
+        print("ℹ️ Past date: Zerodha only returns today's orders, so only alerts are graded.")
 
-    # Evaluate each trade
-    scan_time = datetime.fromtimestamp(log_path.stat().st_mtime)
-    evaluations = []
-    for c in candidates:
-        ev = evaluate_candidate_performance(c, kite, scan_time, exchange_instruments)
-        evaluations.append(ev)
+    sent_any = False
+    for index in indices:
+        alerts = load_day_alerts(index, target_dt)
+        fills = collect_real_fills(orders, index)
+        if not alerts and not fills:
+            print(f"ℹ️ {index}: no alerts or fills on {target_dt}.")
+            continue
+        instruments: List[Dict[str, Any]] = []
+        if kite is not None:
+            try:
+                instruments = kite.instruments("BFO" if index == "SENSEX" else "NFO")
+            except Exception as exc:  # noqa: BLE001
+                print(f"⚠️ Could not load instruments: {type(exc).__name__}")
+        evaluations = [evaluate_real_fill(f, kite, instruments) for f in fills.values()]
+        for c in alerts:
+            if c["option_symbol"] in fills:
+                continue  # graded on the real fill above
+            ev = evaluate_candidate_performance(c, kite, c["_alert_time"], instruments)
+            ev["source"] = "PAPER"
+            ev["alert_time"] = c["_alert_time"].strftime("%H:%M")
+            evaluations.append(ev)
+        print(f"📂 {index}: {len(fills)} real fill(s), {len(evaluations) - len(fills)} alert(s) graded on paper.")
 
-    sym_name = "SENSEX" if "sensex" in log_path.name.lower() else "NIFTY"
-
-    if args.dry_run:
-        print("\n--- LOCAL PREVIEW (DRY RUN) ---")
-        for ev in evaluations:
-            print(f"{ev['option_symbol']:<20} | Entry: {ev['entry_price']} | Peak: {ev['peak_high']} ({ev['max_gain_pct']:+}%) | PnL: {ev['pnl']:+} ({ev['pnl_pct']:+}%) | Outcome: {ev['outcome']}")
-        return
-
-    # Dispatch via Telegram
-    send_hero_zero_summary_telegram(evaluations, symbol_name=sym_name, scan_dt=scan_time)
-
-    # Save summary report
-    sum_dir = ROOT / "logs"
-    sum_dir.mkdir(exist_ok=True)
-    out_file = sum_dir / f"hero_zero_summary_{target_dt.strftime('%Y%m%d_%H%M%S')}.json"
-    with open(out_file, "w", encoding="utf-8") as f:
-        json.dump({"summary_date": str(target_dt), "symbol": sym_name, "evaluations": evaluations}, f, indent=2, default=str)
-
-    print(f"✅ Audit log saved to: {out_file}")
+        if args.dry_run:
+            for ev in evaluations:
+                print(f"  [{ev['source']}] {ev['option_symbol']:<22} entry {ev['entry_price']} | pnl {ev['pnl']:+} | {ev['outcome']}")
+            continue
+        sent_any = send_hero_zero_summary_telegram(evaluations, symbol_name=index,
+                                                   scan_dt=datetime.combine(target_dt, datetime.min.time())) or sent_any
+        sum_dir = ROOT / "logs"
+        sum_dir.mkdir(exist_ok=True)
+        out_file = sum_dir / f"hero_zero_summary_{index.lower()}_{target_dt.strftime('%Y%m%d')}.json"
+        with open(out_file, "w", encoding="utf-8") as f:
+            json.dump({"summary_date": str(target_dt), "symbol": index, "evaluations": evaluations}, f, indent=2, default=str)
+        print(f"✅ Audit log saved to: {out_file}")
 
 
 if __name__ == "__main__":

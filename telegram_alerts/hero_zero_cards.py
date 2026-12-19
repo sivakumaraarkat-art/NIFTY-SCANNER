@@ -67,34 +67,53 @@ def render_gtt_failed(index: str, error: Any) -> str:
                    ui.note("No order is live. Place it by hand if you still want the trade."), ui.footer())
 
 
+def _paper_code(e: Dict[str, Any]) -> str:
+    if e.get("no_data"):
+        return "no price data"
+    if e.get("t2_hit"):
+        return f"T2 {e.get('t2_time') or ''}"
+    if e.get("t1_hit"):
+        return f"T1 {e.get('t1_time') or ''}" + (" → cost" if e.get("runner_be_hit") else "")
+    if e.get("sl_hit"):
+        return f"SL {e.get('sl_time') or ''}"
+    return "expired"
+
+
 def render_summary(index: str, evaluations: List[Dict[str, Any]], day_label: str) -> str:
-    cap = sum(float(e.get("capital", 0)) for e in evaluations)
-    pnl = sum(float(e.get("pnl", 0)) for e in evaluations)
-    t1 = sum(1 for e in evaluations if e.get("t1_hit"))
-    t2 = sum(1 for e in evaluations if e.get("t2_hit"))
-    roi = pnl / cap * 100 if cap else 0.0
-    rows = []
-    for e in evaluations:
-        if e.get("t2_hit"):
-            code = f"T2 {e.get('t2_time') or ''}"
-        elif e.get("t1_hit"):
-            code = f"T1 {e.get('t1_time') or ''}" + (" → cost" if e.get("runner_be_hit") else "")
-        elif e.get("sl_hit"):
-            code = f"SL {e.get('sl_time') or ''}"
-        else:
-            code = "expired"
-        entry = float(e.get("entry_price", 0))
-        detail = ui.kv([("Entry", ui.rupees(entry)),
-                        ("Peak", f"{ui.rupees(float(e.get('peak_high', 0)))}  {float(e.get('max_gain_pct', 0)):+.0f}%"),
-                        ("15:30 settle", ui.rupees(float(e.get("settlement_price", 0)))),
-                        ("Size", f"{e.get('recommended_qty')} × {e.get('lot_size')}")])
-        rows.append(ui.join(ui.trade_line(float(e.get("pnl", 0)), e.get("option_symbol", "?"), code.strip(),
-                                          float(e.get("pnl", 0))), detail))
-    summary = ui.kv([("Net P&L", f"{ui.rupees(pnl, 0, signed=True)}  {roi:+.0f}%"),
-                     ("Capital", ui.rupees(cap, 0)),
-                     ("Hit T1 / T2", f"{t1}/{len(evaluations)} · {t2}/{len(evaluations)}")])
-    return ui.join(ui.header(ui.tone(pnl), f"{index} Hero-Zero · 15:50 result", day_label),
-                   ui.RULE, summary, ui.THIN, f"\n{ui.THIN}\n".join(rows), ui.RULE,
-                   ui.note("Graded from 1-minute candles on the alerted strike (paper). "
-                           "T1 books half at 2×; the rest trails to cost. Charges not included."),
-                   ui.footer("paper"))
+    live = [e for e in evaluations if e.get("source") == "LIVE"]
+    paper = [e for e in evaluations if e.get("source") != "LIVE"]
+    blocks = []
+    if live:
+        net = sum(float(e.get("net_pnl", e.get("pnl", 0))) for e in live)
+        cap = sum(float(e.get("capital", 0)) for e in live)
+        blocks.append(ui.join(
+            "<b>💼 Real trades (Zerodha fills)</b>",
+            ui.kv([("Net P&L", f"{ui.rupees(net, 0, signed=True)}  {net / cap * 100:+.0f}%" if cap else ui.rupees(net, 0, signed=True)),
+                   ("Charges", ui.rupees(-sum(float(e.get('charges', 0)) for e in live), 0)),
+                   ("Capital", ui.rupees(cap, 0))])))
+        for e in live:
+            amt = float(e.get("net_pnl", e.get("pnl", 0)))
+            blocks.append(ui.join(
+                ui.trade_line(amt, e["option_symbol"], f"bought {e.get('fill_time') or '?'} · {e['outcome'].lower()}", amt),
+                ui.kv([("Fill", ui.rupees(float(e["entry_price"]))), ("Qty", f"{e.get('total_shares')}"),
+                       ("Peak after fill", f"{ui.rupees(float(e.get('peak_high', 0)))}  {float(e.get('max_gain_pct', 0)):+.0f}%"),
+                       ("Last 15:30", ui.rupees(float(e.get("settlement_price", 0))))])))
+    if paper:
+        pnl = sum(float(e.get("pnl", 0)) for e in paper)
+        rows = []
+        for e in paper:
+            amt = None if e.get("no_data") else float(e.get("pnl", 0))
+            rows.append(ui.trade_line(amt, e.get("option_symbol", "?"),
+                                      f"alert {e.get('alert_time', '?')} @ {float(e.get('entry_price', 0)):.2f} · {_paper_code(e).strip()}", amt))
+        blocks.append(ui.join("<b>📝 Alerts graded on paper</b>" + ("  <i>(not filled)</i>" if live else ""),
+                              ui.kv([("Paper P&L", ui.rupees(pnl, 0, signed=True)), ("Alerts", str(len(paper)))]),
+                              "\n".join(rows)))
+    headline = (sum(float(e.get("net_pnl", e.get("pnl", 0))) for e in live) if live
+                else sum(float(e.get("pnl", 0)) for e in paper))
+    sub = day_label + (" · real fills" if live else " · no fills, paper only")
+    return ui.join(ui.header(ui.tone(headline), f"{index} Hero-Zero · 15:50 result", sub),
+                   ui.RULE, f"\n{ui.THIN}\n".join(blocks), ui.RULE,
+                   ui.note("Real trades use Zerodha's executed orders: sold shares at the sale price, the rest at the last "
+                           "15:30 price, net of charges. Paper alerts use 1-minute candles from each alert's own price: "
+                           "half at 2×, the rest trailed to cost, before charges."),
+                   ui.footer())
