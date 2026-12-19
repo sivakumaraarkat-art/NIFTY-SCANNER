@@ -8,7 +8,7 @@ CRON_TZ=Asia/Kolkata
 00 06 * * 1-5 /home/ubuntu/NiftyScanner/daily_system_maintenance.sh >> /home/ubuntu/NiftyScanner/cron_logs/cron_maintenance.log 2>&1
 
 # 2. 07:00 AM (Mon-Fri): Automated Zerodha Kite Connect Token Generation
-00 07 * * 1-5 /home/ubuntu/NiftyScanner/v16_stage_20261218/.venv/bin/python /home/ubuntu/NiftyScanner/v16_stage_20261218/scripts/auto_kite_auth.py >> /home/ubuntu/NiftyScanner/nifty_v14_7/logs/auto_auth_cron.log 2>&1
+00 07 * * 1-5 /home/ubuntu/NiftyScanner/v16_stage_20261218/.venv/bin/python /home/ubuntu/NiftyScanner/v16_stage_20261218/scripts/auto_kite_auth.py >> /home/ubuntu/NiftyScanner/logs/auto_auth_cron.log 2>&1
 
 # 3. 08:30 AM (Mon-Fri): Pre-Market News Catalyst Scanner (For Intraday)
 30 08 * * 1-5 cd /home/ubuntu/NiftyScanner/STOCK_SWING_V1_updated && PYTHONPATH=/home/ubuntu/NiftyScanner/nifty_v14_7/venv/lib/python3.12/site-packages /usr/bin/python3 src/scanners/news_scanner_with_twitter.py --hours 48 >> /home/ubuntu/NiftyScanner/cron_logs/cron_news_am.log 2>&1
@@ -103,5 +103,5 @@ CRON_TZ=Asia/Kolkata
 # ==============================================================================
 # 14d. WEEKEND BACKTEST ENGINE & SATURDAY TOKEN REFRESH (SATURDAY 10:00 AM)
 # ==============================================================================
-50 09 * * 6 /home/ubuntu/NiftyScanner/v16_stage_20261218/.venv/bin/python /home/ubuntu/NiftyScanner/v16_stage_20261218/scripts/auto_kite_auth.py --force >> /home/ubuntu/NiftyScanner/nifty_v14_7/logs/auto_auth_cron.log 2>&1
+50 09 * * 6 /home/ubuntu/NiftyScanner/v16_stage_20261218/.venv/bin/python /home/ubuntu/NiftyScanner/v16_stage_20261218/scripts/auto_kite_auth.py --force >> /home/ubuntu/NiftyScanner/logs/auto_auth_cron.log 2>&1
 00 10 * * 6 cd /home/ubuntu/NiftyScanner/STOCK_SWING_V1_updated && PYTHONPATH=/home/ubuntu/NiftyScanner/nifty_v14_7/venv/lib/python3.12/site-packages /usr/bin/python3 src/scanners/weekend_backtest_engine.py --days 5 >> /home/ubuntu/NiftyScanner/cron_logs/cron_weekend_backtest.log 2>&1
