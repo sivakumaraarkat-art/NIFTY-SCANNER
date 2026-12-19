@@ -1,7 +1,6 @@
 """4 PM intraday options summary from monitor event state and scan logs."""
 from __future__ import annotations
 
-import html
 import json
 import os
 from datetime import datetime, time as time_type
@@ -9,7 +8,6 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-import requests
 from dotenv import load_dotenv
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -20,6 +18,7 @@ try:
     from src.scanners import strategy_rules as rules
 except ImportError:
     import strategy_rules as rules  # type: ignore[no-redef]
+from telegram_alerts import tg_ui as ui  # noqa: E402
 load_dotenv()
 IST = ZoneInfo("Asia/Kolkata")
 DIVIDER = "──────────────────────"
@@ -29,42 +28,7 @@ MAX_DAILY_TRADES = int(os.getenv("MAX_DAILY_TRADES", "10"))
 
 
 def send_telegram_message(message: str) -> bool:
-    token, chat = os.getenv("TELEGRAM_BOT_TOKEN"), os.getenv("TELEGRAM_CHAT_ID")
-    if not token or not chat:
-        print("Telegram credentials missing; report printed locally only.")
-        return False
-
-    # Telegram limit is 4096 characters. Chunk cleanly at newlines if needed.
-    chunks = []
-    if len(message) <= 3800:
-        chunks = [message]
-    else:
-        current_chunk = []
-        current_len = 0
-        for line in message.split("\n"):
-            if current_len + len(line) + 1 > 3800 and current_chunk:
-                chunks.append("\n".join(current_chunk))
-                current_chunk = [line]
-                current_len = len(line) + 1
-            else:
-                current_chunk.append(line)
-                current_len += len(line) + 1
-        if current_chunk:
-            chunks.append("\n".join(current_chunk))
-
-    success = True
-    for chunk in chunks:
-        try:
-            response = requests.post(
-                f"https://api.telegram.org/bot{token}/sendMessage",
-                json={"chat_id": chat, "text": chunk, "parse_mode": "HTML", "disable_web_page_preview": True},
-                timeout=15,
-            )
-            response.raise_for_status()
-        except Exception as exc:
-            print(f"Telegram delivery error: {rules.redact_secrets(exc)}")
-            success = False
-    return success
+    return ui.send(os.getenv("TELEGRAM_BOT_TOKEN"), os.getenv("TELEGRAM_CHAT_ID"), message)
 
 
 def load_trades() -> tuple[list[dict[str, Any]], int]:
@@ -194,95 +158,48 @@ def render_report() -> str | None:
     net_pnl = gross_pnl - total_charges
     total_capital = sum(float(t.get("capital", 0) or 0) for t in trades)
 
-    lines = [
-        "⚡ <b>DAILY INTRADAY OPTIONS SUMMARY (4:00 PM)</b>", DIVIDER,
-        f"📅 <b>Date:</b>          <code>{datetime.now(IST).strftime('%d-%b-%Y')}</code>",
-        f"🔄 <b>Scans Executed:</b> <code>{scan_count} (1-Hour Interval)</code>",
-        f"🔍 <b>Unique Signals:</b> <code>{total_trades} Setups (Cap: Max {MAX_DAILY_TRADES}/Day)</code>",
-        f"🎯 <b>Win Rate:</b>      <b>{win_rate:.1f}%</b> ({len(wins)}W / {len(losses)}L"
-        + (f" / {open_count} open" if open_count else "") + ")", DIVIDER,
-        "💰 <b>TRADE-BY-TRADE P&L BREAKDOWN</b>",
-    ]
-
-    for i, trade in enumerate(sorted(trades, key=lambda t: t.get("signal_time", "")), 1):
-        symbol = html.escape(str(trade.get("option_symbol", "unknown")))
-        entry = float(trade.get("entry_price", 0) or 0)
-        reason = trade.get("close_reason", "OPEN")
-        close_price = float(trade.get("close_price", 0) or 0)
+    net_pct = (net_pnl / total_capital * 100) if total_capital > 0 else 0.0
+    code = {"T2_HIT": "T2", "T1_HIT": "T1", "SL_HIT": "SL", "TIME_STOP": "TIME", "EOD_SQUARE_OFF": "EOD"}
+    rows = []
+    notes = []
+    for trade in sorted(trades, key=lambda t: t.get("signal_time", "")):
+        reason = trade.get("close_reason") or "OPEN"
         pnl = float(trade.get("pnl", 0) or 0)
-        pnl_pct = float(trade.get("pnl_pct", 0) or 0)
-        show_time_str = ""
-        hit_time = "Unavailable (unverified legacy record)"
-        if trade.get("hit_time_source") == "minute_candle":
+        net = pnl - trade_charges(trade)
+        at = ""
+        if trade.get("close_time") and trade.get("hit_time_source") == "minute_candle":
             try:
-                dt = datetime.fromisoformat(str(trade.get("close_time")).replace("Z", "+00:00"))
+                dt = datetime.fromisoformat(str(trade["close_time"]).replace("Z", "+00:00"))
                 dt = dt.replace(tzinfo=IST) if dt.tzinfo is None else dt.astimezone(IST)
-                if dt.strftime("%Y%m%d") == trade.get("trade_date") and time_type(9, 15) <= dt.time() <= time_type(15, 30):
-                    if reason == "EOD_SQUARE_OFF":
-                        hit_time = dt.strftime("%H:%M IST") + " (EOD square-off)"
-                    else:
-                        hit_time = dt.strftime("%H:%M IST") + " (1-minute candle)"
+                if time_type(9, 15) <= dt.time() <= time_type(15, 30):
+                    at = dt.strftime(" %H:%M")
             except (ValueError, TypeError):
                 pass
-        elif reason == "OPEN":
-            hit_time = "Not observed"
-            if trade.get("data_status") == "unavailable":
-                hit_time = "Unavailable (market data missing)"
-            elif trade.get("data_status") == "ambiguous_target_sl":
-                hit_time = "Target / SL order unknown in same candle"
+        label = code.get(reason, "OPEN") + at
+        rows.append(ui.trade_line(net, trade.get("option_symbol", "?"), label, net))
+        if trade.get("data_status") == "ambiguous_target_sl":
+            notes.append(f"{ui.short_contract(trade.get('option_symbol', '?'))}: stop and target in the same minute")
+        elif trade.get("data_status") == "unavailable":
+            notes.append(f"{ui.short_contract(trade.get('option_symbol', '?'))}: no market data")
 
-        if reason == "T2_HIT":
-            status_str = f"<b>TARGET 2 HIT 🔥</b>{show_time_str}"
-            display_price = f"Target (₹{trade.get('t2', 0):.2f})"
-            icon = "🟢"
-        elif reason == "T1_HIT":
-            status_str = f"<b>TARGET 1 HIT 🎯</b>{show_time_str}"
-            display_price = f"Target (₹{trade.get('t1', 0):.2f})"
-            icon = "🟢"
-        elif reason == "SL_HIT":
-            status_str = f"<b>SL HIT 🛑</b>{show_time_str}"
-            display_price = f"SL (₹{trade.get('stop_loss', 0):.2f})"
-            icon = "🔴"
-        elif reason == "TIME_STOP":
-            icon = "🟢" if pnl > 0 else ("🔴" if pnl < 0 else "⚪")
-            status_str = f"<b>TIME STOP ⏳ (no progress in {rules.TIME_STOP_MINUTES} min)</b>"
-            display_price = f"Exit (₹{close_price:.2f})"
-        elif reason == "EOD_SQUARE_OFF":
-            tag = "PROFIT" if pnl > 0 else ("LOSS" if pnl < 0 else "FLAT")
-            icon = "🟢" if pnl > 0 else ("🔴" if pnl < 0 else "⚪")
-            status_str = f"<b>EOD SQUARED OFF ⏱️ ({tag})</b>"
-            display_price = f"Exit (₹{close_price:.2f})"
-        else:
-            status_str = f"<b>{reason}</b>"
-            display_price = f"Live (₹{close_price:.2f})" if close_price > 0 else "Live (Open)"
-            icon = "🟡"
-
-        pnl_str = f"+₹{pnl:,.2f}" if pnl >= 0 else f"-₹{abs(pnl):,.2f}"
-        pct_str = f"+{pnl_pct:.1f}%" if pnl_pct >= 0 else f"{pnl_pct:.1f}%"
-
-        lines.extend([
-            f"\n{icon} <b>#{i} {symbol}</b>",
-            f"├─ 📈 <b>Entry:</b> <code>₹{entry:.2f}</code> → <b>Exit:</b> <code>{display_price}</code>",
-            f"├─ 🎯 <b>Status:</b> {status_str}",
-            f"├─ 🕒 <b>Hit time:</b> <code>{html.escape(hit_time)}</code>",
-            f"└─ 💵 <b>P&L:</b>    <b>{pnl_str}</b> (<b>{pct_str}</b>)",
-        ])
-
-    def money(v: float) -> str:
-        return f"+₹{v:,.2f}" if v >= 0 else f"-₹{abs(v):,.2f}"
-
-    net_pct = (net_pnl / total_capital * 100) if total_capital > 0 else 0.0
-
-    lines.extend([
-        DIVIDER,
-        f"💼 <b>TOTAL CAPITAL:</b> <code>₹{total_capital:,.0f}</code>",
-        f"📊 <b>GROSS P&L:</b>      <code>{money(gross_pnl)}</code>",
-        f"🧾 <b>CHARGES (est.):</b> <code>-₹{total_charges:,.2f}</code>",
-        f"💰 <b>NET P&L TODAY:</b>  <b>{money(net_pnl)}</b> (<b>{net_pct:+.1f}%</b>)",
-        DIVIDER,
-        "<i>Summary excludes duplicate scans of the same contract. Hit times have minute precision, not exact seconds. Legacy records require reconciliation. The partial signal minute is excluded. Exit uses the first threshold candle; same-candle T2 takes precedence over T1.</i>"
+    record = f"{len(wins)}W / {len(losses)}L" + (f" / {open_count} open" if open_count else "")
+    summary = ui.kv([
+        ("Net P&L", ui.rupees(net_pnl, 0, signed=True) + f"  {net_pct:+.1f}%"),
+        ("Gross", ui.rupees(gross_pnl, 0, signed=True)),
+        ("Charges", ui.rupees(-total_charges, 0)),
+        ("Win rate", f"{win_rate:.1f}%  {record}"),
+        ("Capital used", ui.rupees(total_capital, 0)),
     ])
-    return "\n".join(lines)
+    return ui.join(
+        ui.header(ui.tone(net_pnl) if closed else "⚡", "Intraday options · day close",
+                  f"{datetime.now(IST).strftime('%a %d %b %Y')} · {total_trades} trades from {scan_count} scans"),
+        ui.RULE,
+        summary,
+        "\n".join(rows),
+        ui.note("Exit: T1/T2 target, SL stop, TIME 90-min time stop, EOD 15:25 square-off. P&L per trade is net of charges.")
+        + ("\n" + ui.note("⚠ " + "; ".join(notes)) if notes else ""),
+        ui.footer("paper"),
+    )
 
 
 def main() -> None:

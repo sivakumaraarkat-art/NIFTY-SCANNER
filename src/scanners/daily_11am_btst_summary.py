@@ -1,6 +1,5 @@
 """11 AM IST review of the exact previous BTST selection; signal MTM, not realised fills."""
 import argparse
-import html
 import json
 import math
 import os
@@ -8,7 +7,6 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-import requests
 from dotenv import load_dotenv
 from btst_batch import IST, project_root, logs_directory, load_batch, now_ist, contract_id
 
@@ -20,6 +18,7 @@ try:
     from src.scanners import strategy_rules as rules
 except ImportError:
     import strategy_rules as rules  # type: ignore[no-redef]
+from telegram_alerts import tg_ui as ui  # noqa: E402
 
 
 def get_kite_client():
@@ -63,46 +62,7 @@ def get_telegram_credentials():
 
 def send_telegram_message(text: str) -> bool:
     token, chat = get_telegram_credentials()
-    if not token or not chat:
-        print("⚠️ Telegram keys missing. Skipping alert dispatch.")
-        return False
-    url = f"https://api.telegram.org/bot{token}/sendMessage"
-
-    # Telegram limit is 4096 characters. Chunk cleanly at newlines if needed.
-    chunks = []
-    if len(text) <= 3800:
-        chunks = [text]
-    else:
-        current_chunk = []
-        current_len = 0
-        for line in text.split("\n"):
-            if current_len + len(line) + 1 > 3800 and current_chunk:
-                chunks.append("\n".join(current_chunk))
-                current_chunk = [line]
-                current_len = len(line) + 1
-            else:
-                current_chunk.append(line)
-                current_len += len(line) + 1
-        if current_chunk:
-            chunks.append("\n".join(current_chunk))
-
-    success = True
-    for chunk in chunks:
-        payload = {
-            "chat_id": chat,
-            "text": chunk,
-            "parse_mode": "HTML",
-            "disable_web_page_preview": True,
-        }
-        try:
-            r = requests.post(url, json=payload, timeout=15)
-            r.raise_for_status()
-            if not r.json().get("ok"):
-                success = False
-        except Exception as e:
-            print(f"[TELEGRAM] Delivery failed or unknown ({type(e).__name__}): {rules.redact_secrets(e)}")
-            success = False
-    return success
+    return ui.send(token, chat, text)
 
 
 def valid_quote_price(quote, at):
@@ -127,6 +87,20 @@ def valid_quote_price(quote, at):
         return None
 
 
+def quote_after_scan(quote, scan_date) -> bool:
+    """True only when the quote belongs to a session after the BTST scan date."""
+    stamp = quote.get("last_trade_time") or quote.get("timestamp")
+    if not stamp:
+        return False
+    try:
+        if not isinstance(stamp, datetime):
+            stamp = datetime.fromisoformat(str(stamp))
+        day = (stamp.replace(tzinfo=IST) if stamp.tzinfo is None else stamp.astimezone(IST)).date()
+        return day > datetime.fromisoformat(str(scan_date)[:10]).date()
+    except (TypeError, ValueError):
+        return False
+
+
 def evaluate_btst_performance(log_dir=None, scan_date=None, *, offline=False, at=None, kite=None):
     at = (at or now_ist()).astimezone(IST)
     path, batch = load_batch(logs_directory(__file__, log_dir), scan_date, at)
@@ -144,6 +118,10 @@ def evaluate_btst_performance(log_dir=None, scan_date=None, *, offline=False, at
         entry = float(c.get("entry_price", c.get("ltp")))
         quantity = int(c["recommended_qty"]) * int(c["lot_size"])
         quote = quotes.get(key) or {}
+        if not quote_after_scan(quote, batch["scan_date"]):
+            # Weekend/holiday or stale feed: the quote's session is the scan day itself (before entry),
+            # so its open/high/low say nothing about the overnight hold.
+            quote = {}
         current = valid_quote_price(quote, at)
 
         # Session OHLC so far decides which rule fired. Order matters:
@@ -205,44 +183,42 @@ def evaluate_btst_performance(log_dir=None, scan_date=None, *, offline=False, at
             "total_net_rule_pnl": sum(t["net_rule_pnl"] for t in ruled) if ruled else None}
 
 
+def _status_code(outcome: str) -> str:
+    o = outcome.upper()
+    if "GAPPED" in o:
+        return "GAP SL"
+    for key, code in (("SL HIT", "SL"), ("TARGET 2", "T2"), ("TARGET 1", "T1"), ("OPEN", "OPEN"), ("AWAITING", "NO QUOTE")):
+        if key in o:
+            return code
+    return outcome[:10]
+
+
 def format_report(report):
-    esc = lambda value: html.escape(str(value))
-    lines = ["⚡ <b>BTST NEXT-DAY PERFORMANCE SUMMARY — 11 AM AUDIT</b>",
-             f"📅 <b>Scan Date:</b> <code>{esc(report['scan_date'])}</code>",
-             f"🕒 <b>Audit Time:</b> <code>{esc(report['audit_time'][:16].replace('T', ' '))} IST</code>",
-             f"📦 <b>Batch ID:</b> <code>{esc(report['batch_id'])}</code>",
-             f"🎯 <b>Contracts Monitored:</b> <b>{report['total_trades']} Selected</b>",
-             "──────────────────────"]
-    for i, trade in enumerate(report["trades"], 1):
-        current = "N/A" if trade["current"] is None else f"₹{trade['current']:.2f}"
-        pnl = "N/A" if trade["pnl"] is None else f"₹{trade['pnl']:+,.2f}"
-        rule_pnl = "N/A" if trade["net_rule_pnl"] is None else f"₹{trade['net_rule_pnl']:+,.2f}"
-        decided = trade["net_rule_pnl"] if trade["net_rule_pnl"] is not None else (trade["pnl"] or 0)
-        icon = "🟢" if decided > 0 else ("🔴" if decided < 0 else "⚖️")
-        open_px = f"Open ₹{trade['open']:.2f} · " if trade.get("open") else ""
-        lines.extend([
-            f"\n{icon} <b>#{i} {esc(trade['option_symbol'])}</b>",
-            f"├─ 📈 <b>Entry:</b> <code>₹{trade['entry']:.2f}</code> → <b>11 AM:</b> <code>{current}</code>",
-            f"├─ 📊 <b>Range:</b> <code>{open_px}Low ₹{trade['low']:.2f} — High ₹{trade['high']:.2f}</code>",
-            f"├─ 🎯 <b>Status:</b> <b>{esc(trade['outcome'])}</b>",
-            f"├─ 💵 <b>Rule P&L (net):</b> <b>{rule_pnl}</b> (Size: {trade['quantity']} units)",
-            f"└─ 📍 <b>11 AM MTM:</b> {pnl}",
-        ])
-    priced, total = report['priced_trades'], report['total_trades']
-    pnl = "N/A" if report['total_pnl'] is None else f"₹{report['total_pnl']:+,.2f}"
-    net_rule = "N/A" if report.get('total_net_rule_pnl') is None else f"₹{report['total_net_rule_pnl']:+,.2f}"
-    charges = "N/A" if report.get('total_charges') is None else f"₹{report['total_charges']:,.2f}"
-    lines.extend([
-        "\n──────────────────────",
-        f"📊 <b>Priced Contracts:</b> {priced}/{total}",
-        f"💰 <b>Rule P&L (net of charges):</b> <b>{net_rule}</b>",
-        f"🧾 <b>Charges (est.):</b> {charges}",
-        f"📍 <b>11 AM MTM (gross):</b> {pnl}",
-        "──────────────────────",
-        "<i>Rule P&L: a gap below the stop fills at the open; otherwise SL is taken before a target "
-        "when the bar order is unknown. Session range 09:15 to the audit time. Slippage not included.</i>"
+    lines = []
+    for trade in report["trades"]:
+        code = _status_code(trade["outcome"])
+        result = trade["net_rule_pnl"] if trade["net_rule_pnl"] is not None else trade["pnl"]
+        move = (f"{(trade['outcome_price'] - trade['entry']) / trade['entry'] * 100:+.0f}%"
+                if trade.get("outcome_price") and trade["entry"] else "")
+        lines.append(ui.trade_line(result, trade["option_symbol"], f"{code} {move}".strip(), result))
+    priced, total = report["priced_trades"], report["total_trades"]
+    net = report.get("total_net_rule_pnl")
+    summary = ui.kv([
+        ("Net P&L (rules)", ui.rupees(net, 0, signed=True)),
+        ("Charges", ui.rupees(-(report.get("total_charges") or 0), 0) if report.get("total_charges") is not None else "—"),
+        ("11 AM mark", ui.rupees(report.get("total_pnl"), 0, signed=True)),
+        ("Priced", f"{priced}/{total}"),
     ])
-    return "\n".join(lines)
+    return ui.join(
+        ui.header(ui.tone(net) if net is not None else "🌙", "BTST · next-day check",
+                  f"Scan {report['scan_date']} · {total} contract{'s' if total != 1 else ''} · batch {report['batch_id']}"),
+        ui.RULE,
+        summary,
+        "\n".join(lines) if lines else ui.note("No contracts were selected."),
+        ui.note("GAP SL = opened below the stop and filled at the open. Otherwise the stop is taken before a "
+                "target when both fall in the session range. Net of charges; slippage not included."),
+        ui.footer("paper"),
+    )
 
 
 def generate_and_send_11am_report(log_dir=None, scan_date=None, *, dry_run=False, offline=False):

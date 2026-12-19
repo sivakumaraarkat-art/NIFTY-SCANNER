@@ -192,14 +192,13 @@ def test_daily_4pm_summary_eod_square_off(monkeypatch, tmp_path):
 
     # Win rate: 2 wins (T1_HIT + EOD_WIN_TRADE), 1 loss (EOD_LOSS_TRADE) -> 66.7%
     assert "66.7%" in report
-    assert "(2W / 1L)" in report
+    assert "2W / 1L" in report
 
-    # EOD squared off display
-    assert "EOD SQUARED OFF ⏱️ (PROFIT)" in report
-    assert "EOD SQUARED OFF ⏱️ (LOSS)" in report
-    assert "15:25 IST (EOD square-off)" in report
-    assert "<b>Exit:</b> <code>Exit (₹5.20)</code>" in report
-    assert "<b>Exit:</b> <code>Exit (₹2.90)</code>" in report
+    # EOD squared-off trades are shown with their 15:25 exit, one profit and one loss
+    eod_lines = [ln for ln in report.splitlines() if "EOD 15:25" in ln and ln[:1] in "🟢🔴⚪"]
+    assert len(eod_lines) == 2
+    assert any(ln.startswith("🟢") for ln in eod_lines)
+    assert any(ln.startswith("🔴") for ln in eod_lines)
 
     # Ensure "Not observed" and "Live (₹0.00)" DO NOT appear
     assert "Not observed" not in report

@@ -136,3 +136,12 @@ def test_btst_gap_fills_at_open_not_at_stop():
 def test_redact_secrets():
     msg = "400 Client Error for url: https://api.telegram.org/bot1234567890:FAKEfakeFAKEfakeFAKEfakeFAKEfake123/sendMessage"
     assert "FAKEfake" not in R.redact_secrets(msg)
+
+
+def test_btst_audit_ignores_quotes_from_the_scan_session():
+    import sys
+    sys.path.insert(0, "src/scanners")
+    from src.scanners.daily_11am_btst_summary import quote_after_scan
+    assert not quote_after_scan({"last_trade_time": "2026-12-18 15:29:59"}, "2026-12-18")   # weekend run
+    assert quote_after_scan({"last_trade_time": "2026-12-21 10:59:00"}, "2026-12-18")
+    assert not quote_after_scan({}, "2026-12-18")
