@@ -18,6 +18,15 @@ from src.scanners.hero_zero_350pm_summary import (
 )
 
 
+import pytest  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _candle_cache_in_tmp(tmp_path, monkeypatch):
+    """The 15:50 grader saves Kite candles under ROOT/logs; keep test data out of the real logs folder."""
+    import src.scanners.hero_zero_350pm_summary as hz_summary
+    monkeypatch.setattr(hz_summary, "ROOT", tmp_path)
+
 def test_sensex_hero_zero_quality_strike_structure():
     """Verify Sensex candidate resolution provides single best candidate by default and both when requested."""
     # Test single best candidate (default mode)
