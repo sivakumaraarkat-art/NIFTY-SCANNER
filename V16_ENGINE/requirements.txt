@@ -1,0 +1,6 @@
+kiteconnect
+pandas
+requests
+psycopg[binary]
+pyotp
+tzdata

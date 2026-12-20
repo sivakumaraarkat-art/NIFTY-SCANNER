@@ -1,0 +1,8 @@
+.credentials.json
+.env
+.venv/
+logs/
+csv/
+__pycache__/
+*.pyc
+*.bak*

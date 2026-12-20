@@ -1,0 +1,57 @@
+{
+  "trading": {
+    "symbol": "NIFTY",
+    "lot_size": 130,
+    "sl_points": 18.0,
+    "target_points": null,
+    "spike_points": 30,
+    "spike_window_minutes": 3
+  },
+  "strategy": {
+    "rules_version": "v16",
+    "target_risk_reward": 1.0,
+    "strong_target_risk_reward": 2.2,
+    "normal_target_risk_reward": 1.8,
+    "dynamic_target_min_points": 20.0,
+    "dynamic_target_max_points": 60.0,
+    "stagnation_minutes": 20,
+    "stagnation_min_profit_points": 3.0
+  },
+  "market_hours": {
+    "market_open": "09:15",
+    "market_close": "15:30",
+    "entry_cutoff": "15:20",
+    "force_exit_time": "15:25"
+  },
+  "monitoring": {
+    "stage9_refresh_seconds": 30,
+    "option_check_interval_seconds": 4,
+    "spike_sample_interval_seconds": 2
+  },
+  "stage9": {
+    "cycles": 0,
+    "window": 3,
+    "threshold": 2
+  },
+  "contracts": {
+    "premium_min": 110.0,
+    "premium_max": 220.0,
+    "search_points": 200.0,
+    "require_premium": true
+  },
+  "paper_trading": {
+    "enabled": true,
+    "csv_path": "csv/stage10_paper_trades_{date}.csv",
+    "exit_cooldown_seconds": 900,
+    "include_charges": true
+  },
+  "telegram": {
+    "enabled": true,
+    "use_credentials_file": true
+  },
+  "postgres": {
+    "enabled": false,
+    "dsn_env": "NIFTY_POSTGRES_DSN",
+    "dsn": ""
+  }
+}
