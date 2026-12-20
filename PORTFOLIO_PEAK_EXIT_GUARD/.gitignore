@@ -1,0 +1,14 @@
+# credentials and tokens - never commit
+.env
+.credentials.json
+.kite_access_token
+.kite_api_key
+*.key
+# runtime state
+.portfolio_state.json
+.portfolio_stops.json
+.portfolio_stops.tmp
+.alert_cooldown.json
+logs/
+__pycache__/
+*.pyc

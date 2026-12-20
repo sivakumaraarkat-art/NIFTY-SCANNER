@@ -1,0 +1,258 @@
+"""
+guard_core.py — decision logic for the Portfolio Peak Exit Guard (rewritten 20-Dec-2026).
+
+What changed and why (review of 20-Dec-2026):
+  * No instruction to average down. Deep-loss cards show, for information only, how many shares would fit
+    under a per-stock cap of the portfolio (MAX_POSITION_PCT) and what that would do to the average.
+  * "Peak" labels only near the 52-week high. A stock 80% below its cost is not at a peak.
+  * Stops come from each stock's volatility (2.5 x ATR below the 60-day closing high), are kept in a ledger,
+    only ever move up while the stock is above them, and re-arm after a break. No fixed +/-8% levels.
+  * News never produces a buy or sell. Stale headlines (an old quarter, a past date) and quote/prediction
+    pages are dropped. The query uses the company name only.
+"""
+from __future__ import annotations
+
+import re
+from datetime import date, datetime, timedelta
+from typing import Any, Dict, List, Optional
+
+import numpy as np
+import pandas as pd
+
+ATR_MULT = 2.5
+STOP_LOOKBACK_DAYS = 60
+NEAR_HIGH_PCT = 10.0          # "near peak" = within 10% of the 52-week high
+EXTENDED_ABOVE_EMA50 = 1.20   # 20% above the 50-day average = stretched
+DEEP_LOSS_PCT = -30.0
+MAX_POSITION_PCT = 5.0        # info-only cap for any "what if I add" maths
+
+# decision_type -> (icon, label). Order of the summary follows this dict.
+STATUS = {
+    "STOP_HIT":     ("🔴", "STOP HIT — review exit"),
+    "DEEP_LOSS":    ("🟠", "DEEP LOSS, DOWNTREND — review thesis"),
+    "DOWNTREND":    ("🟠", "DOWNTREND — below 50 & 200-day avg"),
+    "NEAR_PEAK":    ("🟡", "NEAR 52W HIGH, STRETCHED — consider booking part"),
+    "WEAK":         ("⚪", "WEAK — below 50-day avg, watch"),
+    "HOLD":         ("🟢", "HOLD — trend up"),
+    "NO_DATA":      ("❔", "NO PRICE HISTORY"),
+}
+
+
+# ──────────────────────────────────────────────────────────────
+# Indicators
+# ──────────────────────────────────────────────────────────────
+def compute_indicators(records: List[Dict[str, Any]]) -> Optional[Dict[str, float]]:
+    """Daily candles -> indicator snapshot. Needs >= 30 bars; EMA200 only reported with >= 200 bars."""
+    if not records or len(records) < 30:
+        return None
+    df = pd.DataFrame(records)
+    close = df["close"].astype(float)
+    high = df["high"].astype(float)
+    low = df["low"].astype(float)
+    ema50 = close.ewm(span=50, adjust=False).mean()
+    ema200 = close.ewm(span=200, adjust=False).mean()
+    delta = close.diff()
+    gain = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
+    loss = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
+    rsi = 100 - 100 / (1 + gain / loss.replace(0, np.nan))
+    tr = pd.concat([high - low, (high - close.shift()).abs(), (low - close.shift()).abs()], axis=1).max(axis=1)
+    atr = tr.rolling(14).mean()
+    last = len(df) - 1
+    return {
+        "close": float(close.iloc[-1]),
+        "prev_close": float(close.iloc[-2]),
+        "ema20": float(close.ewm(span=20, adjust=False).mean().iloc[-1]),
+        "ema50": float(ema50.iloc[-1]),
+        "ema200": float(ema200.iloc[-1]) if len(df) >= 200 else float("nan"),
+        "rsi": float(rsi.iloc[-1]) if not np.isnan(rsi.iloc[-1]) else 50.0,
+        "atr": float(atr.iloc[-1]) if not np.isnan(atr.iloc[-1]) else float(close.iloc[-1]) * 0.03,
+        "high_close_60d": float(close.tail(STOP_LOOKBACK_DAYS).max()),
+        "high_52w": float(high.tail(250).max()),
+        "low_52w": float(low.tail(250).min()),
+        "bars": float(last + 1),
+    }
+
+
+# ──────────────────────────────────────────────────────────────
+# Trailing-stop ledger
+# ──────────────────────────────────────────────────────────────
+def update_stop(ind: Dict[str, float], prev: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Return the new ledger entry and whether the stop was freshly broken.
+
+    candidate = highest close of the last 60 days - 2.5 x ATR.
+    * no ledger yet          -> stop = candidate, no break reported
+    * close >= previous stop -> stop = max(previous stop, candidate)   (only moves up)
+    * close <  previous stop and the last recorded close was above it -> FRESH BREAK; re-arm
+    * close <  previous stop and it was already below                 -> re-arm, no new break
+    Arming (first time / re-arm) uses the candidate when it is below the close, else close - 2.5 x ATR.
+    """
+    candidate = round(ind["high_close_60d"] - ATR_MULT * ind["atr"], 2)
+    close = ind["close"]
+    # a stop must sit below the price it protects: if the 60-day level is at/above the close, arm it
+    # 2.5 x ATR below the close instead (stock already fallen; otherwise it would "break" every day)
+    armed = candidate if candidate < close else round(close - ATR_MULT * ind["atr"], 2)
+    if not prev or "stop" not in prev:
+        return {"stop": armed, "last_close": close, "fresh_break": False, "broken_stop": None}
+    p_stop = float(prev["stop"])
+    p_close = float(prev.get("last_close", close))
+    if close >= p_stop:
+        return {"stop": max(p_stop, candidate), "last_close": close, "fresh_break": False, "broken_stop": None}
+    fresh = p_close >= p_stop
+    return {"stop": armed, "last_close": close, "fresh_break": fresh, "broken_stop": p_stop if fresh else None}
+
+
+# ──────────────────────────────────────────────────────────────
+# Classification
+# ──────────────────────────────────────────────────────────────
+def classify(ind: Dict[str, float], stop_info: Dict[str, Any], pnl_pct: float) -> str:
+    close, ema50, ema200 = ind["close"], ind["ema50"], ind["ema200"]
+    has200 = not np.isnan(ema200)
+    if stop_info.get("fresh_break"):
+        return "STOP_HIT"
+    below_both = close < ema50 and (close < ema200 if has200 else True)
+    if below_both and (ema50 < ema200 if has200 else True):
+        return "DEEP_LOSS" if pnl_pct <= DEEP_LOSS_PCT else "DOWNTREND"
+    off_high = (ind["high_52w"] - close) / ind["high_52w"] * 100 if ind["high_52w"] > 0 else 100.0
+    if off_high <= NEAR_HIGH_PCT and (ind["rsi"] >= 70 or close >= ema50 * EXTENDED_ABOVE_EMA50):
+        return "NEAR_PEAK"
+    if close >= ema50:
+        return "HOLD"
+    return "WEAK"
+
+
+def what_if_add(held_qty: float, avg_price: float, ltp: float, portfolio_value: float,
+                cap_pct: float = MAX_POSITION_PCT) -> Dict[str, Any]:
+    """Information only: room under the per-stock cap and the average that buying it would give."""
+    pos_value = held_qty * ltp
+    pos_pct = pos_value / portfolio_value * 100 if portfolio_value > 0 else 0.0
+    room_value = max(0.0, portfolio_value * cap_pct / 100 - pos_value)
+    room_qty = int(room_value // ltp) if ltp > 0 else 0
+    new_avg = ((held_qty * avg_price) + room_qty * ltp) / (held_qty + room_qty) if (held_qty + room_qty) > 0 else avg_price
+    return {"position_pct": round(pos_pct, 1), "cap_pct": cap_pct, "room_qty": room_qty,
+            "room_value": round(room_qty * ltp, 2), "new_avg": round(new_avg, 2)}
+
+
+# ──────────────────────────────────────────────────────────────
+# News filtering
+# ──────────────────────────────────────────────────────────────
+_MONTHS = {m: i for i, m in enumerate(["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"], 1)}
+JUNK_TITLE = re.compile(
+    r"share price today|stock price today|price prediction|option chain|trader analysis|investor analysis|"
+    r"seasonal returns|live quote|stock price & chart|stock price and chart|share price live|earnings date, reports|"
+    r"dividend history|technical analysis today|stock price, news|quote, chart|price forecast|should you buy|"
+    r"share price news and|penny stocks under|best .{0,20}stocks (?:under|for)|\)\s*-\s*stock analysis", re.I)
+
+# Publishers seen re-dating months-old filings as new (20-Dec-2026 check: a Nov-2023 order, June toll data,
+# Q1 results and a 2-Dec CCI approval all came back as "last 24h").
+UNRELIABLE_DATE_SOURCES = {"scanx.trade"}
+
+
+def quarter_end(q: int, fy2: int) -> date:
+    """Indian FY: Q1 = Apr-Jun of FY start year. FY27 = Apr-2026..Mar-2027."""
+    start_year = 2000 + fy2 - 1
+    return {1: date(start_year, 6, 30), 2: date(start_year, 9, 30),
+            3: date(start_year, 12, 31), 4: date(start_year + 1, 3, 31)}[q]
+
+
+def is_stale_headline(title: str, today: date) -> bool:
+    """True when the headline itself names an old quarter or a date well in the past."""
+    t = title or ""
+    for q, fy in re.findall(r"\bQ([1-4])\s*-?\s*FY\s*'?(\d{2})\b", t, re.I):
+        if today > quarter_end(int(q), int(fy)) + timedelta(days=75):
+            return True
+    for d, mon in re.findall(r"\b(\d{1,2})(?:st|nd|rd|th)?\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\b", t, re.I) + \
+            [(d, m) for m, d in re.findall(r"\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+(\d{1,2})\b", t, re.I)]:
+        try:
+            dt = date(today.year, _MONTHS[mon[:3].lower()], int(d))
+        except ValueError:
+            continue
+        age = (today - dt).days
+        if 20 <= age <= 300:
+            return True
+    return False
+
+
+def keep_headline(title: str, today: date) -> bool:
+    return bool(title) and not JUNK_TITLE.search(title) and not is_stale_headline(title, today)
+
+
+RESULTS_SOON = re.compile(r"board meeting (?:on|tomorrow|scheduled)|to consider (?:quarterly |financial |unaudited )?results|"
+                          r"results (?:tomorrow|on|date)|board to (?:meet|consider)|intimation of board meeting", re.I)
+NEG_WORDS = re.compile(r"\b(?:fraud|probe|raid|penalty|default|insolvency|nclt|downgrade|resigns?|breach|loss widens|"
+                       r"profit falls|plunges?|slumps?|tumbles?|sebi order|show cause)\b", re.I)
+
+
+GENERIC_NAME_WORDS = {"india", "indian", "the", "ltd", "limited", "energy", "services", "infra", "infrastructure",
+                      "industries", "corporation", "corp", "company", "projects", "capital", "markets", "foods",
+                      "green", "power", "bank", "finance", "housing", "coal", "gail", "oil", "ashok", "standard",
+                      "maharashtra", "gujarat", "tamil", "bharat", "national", "global", "new"}
+
+
+def company_key(name: str) -> str:
+    """The part of a company name a headline must contain: its first distinctive word, or the first two
+    words when the first is short/generic ("Coal India", "Ashok Leyland", "Indian Oil")."""
+    words = [w for w in re.split(r"\s+", name.strip()) if w]
+    if not words:
+        return ""
+    if len(words) >= 2 and (len(words[0]) < 6 or words[0].lower() in GENERIC_NAME_WORDS):
+        return f"{words[0]} {words[1]}"
+    return words[0]
+
+
+def mentions_company(title: str, name: str, symbol: str = "") -> bool:
+    key = company_key(name)
+    # prefix match allowed ("IRB Infra" -> "IRB Infrastructure"), except a short single word ("ECOS" != "ecosystem")
+    tail = r"(?!\w)" if (" " not in key and len(key) < 6) else ""
+    if key and re.search(r"(?<!\w)" + re.escape(key) + tail, title, re.I):
+        return True
+    return bool(symbol) and len(symbol) >= 4 and re.search(r"(?<![\w+])" + re.escape(symbol) + r"(?!\w)", title) is not None
+
+
+def news_tags(title: str) -> List[str]:
+    tags = []
+    if RESULTS_SOON.search(title):
+        tags.append("results/board meeting")
+    if NEG_WORDS.search(title):
+        tags.append("risk")
+    if re.search(r"\b(?:dividend|bonus|split|buyback|record date)\b", title, re.I):
+        tags.append("corporate action")
+    return tags
+
+
+def company_query_name(symbol: str, name_map: Dict[str, str], kite_name: str = "") -> str:
+    if symbol in name_map:
+        return name_map[symbol]
+    n = re.sub(r"\b(?:LTD|LIMITED|LT|L)\.?$", "", (kite_name or "").strip(), flags=re.I).strip()
+    return n.title() if n else symbol
+
+
+# ──────────────────────────────────────────────────────────────
+# Telegram text
+# ──────────────────────────────────────────────────────────────
+def summary_lines(results: List[Dict[str, Any]], skipped: List[str]) -> List[str]:
+    order = list(STATUS)
+    lines = []
+    for dt in order:
+        group = [r for r in results if r["decision_type"] == dt]
+        if not group:
+            continue
+        icon, label = STATUS[dt]
+        lines.append(f"\n{icon} <b>{label}</b> ({len(group)})")
+        for r in sorted(group, key=lambda r: r.get("pnl_pct", 0)):
+            stop = r.get("stop")
+            stop_txt = f"stop ₹{stop:,.2f} ({(stop / r['ltp'] - 1) * 100:+.0f}%)" if stop and r["ltp"] else "stop —"
+            lines.append(f"<code>{r['symbol']:<11}</code> ₹{r['ltp']:,.2f} | P&L {r['pnl_pct']:+.1f}% | {stop_txt}")
+    if skipped:
+        lines.append(f"\n❔ <b>Not analysed</b> (no price history): {', '.join(skipped)}")
+    return lines
+
+
+def chunk_message(header: str, lines: List[str], limit: int = 3800) -> List[str]:
+    msgs, cur = [], header
+    for ln in lines:
+        if len(cur) + len(ln) + 1 > limit:
+            msgs.append(cur)
+            cur = header.split("\n")[0] + " (cont.)"
+        cur += "\n" + ln
+    msgs.append(cur)
+    return msgs
