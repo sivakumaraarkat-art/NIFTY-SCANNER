@@ -387,12 +387,41 @@ _BARE_AMP = re.compile(rb'&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);)')
 _XML_CTRL = re.compile(rb'[\x00-\x08\x0b\x0c\x0e-\x1f]')
 
 
+_ITEM_BLOCK = re.compile(rb'<(item|entry)\b[^>]*>.*?</\1>', re.S)
+_NS_DECL = re.compile(rb'\sxmlns(?::[\w.-]+)?="[^"]*"')
+
+
 def parse_feed_xml(content: bytes) -> ET.Element:
-    """Parse a feed; on a stray '&' or control character repair the bytes once instead of dropping it."""
+    """Parse a feed; on a stray '&' or control character repair the bytes once instead of dropping it.
+
+    If the repaired feed still does not parse (e.g. one article with an invalid character, as
+    Business Standard served on 15-17 Dec 2026), parse each <item>/<entry> on its own and keep
+    the ones that parse, so one broken article no longer drops the whole feed.
+    """
     try:
         return ET.fromstring(content)
     except ET.ParseError:
-        return ET.fromstring(_XML_CTRL.sub(b'', _BARE_AMP.sub(b'&amp;', content)))
+        pass
+    repaired = _XML_CTRL.sub(b'', _BARE_AMP.sub(b'&amp;', content))
+    try:
+        return ET.fromstring(repaired)
+    except ET.ParseError as err:
+        blocks = [m.group(0) for m in _ITEM_BLOCK.finditer(repaired)]
+        if not blocks:
+            raise
+        head = repaired[:repaired.find(blocks[0])]
+        ns = b' '.join(dict.fromkeys(m.group(0).strip() for m in _NS_DECL.finditer(head)))
+        root = ET.Element('rss')
+        channel = ET.SubElement(root, 'channel')
+        for block in blocks:
+            try:
+                channel.append(ET.fromstring(b'<wrap ' + ns + b'>' + block + b'</wrap>')[0])
+            except ET.ParseError:
+                continue
+        if not len(channel):
+            raise err
+        logger.warning("Feed XML broken (%s); kept %d of %d items", err, len(channel), len(blocks))
+        return root
 
 
 def fetch_rss_feed(url: str, max_retries: int = 2) -> list[dict]:
