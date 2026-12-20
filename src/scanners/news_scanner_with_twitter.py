@@ -5,6 +5,18 @@ Scores are directional indices, not confidence percentages or trade advice.
 Unknown publication times are skipped. No claim of real-time X access or verified filings.
 Usage: python news_scanner_with_twitter.py --hours 48 --today-only
 Dependencies: requests; openpyxl (optional Excel output).
+
+Review 20-Dec-2026:
+  * Symbol keys are NSE F&O underlyings (checked against Kite NFO): TATAMOTORS -> TMPV, ZOMATO -> ETERNAL,
+    PBFINTECH folded into POLICYBZR, non-F&O ACC/CYIENT/IRCTC/IREDA removed, 120 missing F&O stocks added.
+  * Fewer wrong attributions: LT Foods, RBI ("Reserve Bank of India"), MCX commodity prices, global Nestle /
+    Siemens / ABB / Bosch / Cummins / Hyundai, and brokers quoted as the source (Motilal Oswal, Anand Rathi,
+    Angel One, SBI Securities) no longer count as news on those stocks.
+  * Direction: "retains Buy/Sell", "raises/cuts targets", "hits new peak", "soars 24%", "52-week low",
+    upper/lower circuit; multi-company headlines are split on commas so each name gets its own clause.
+  * Feeds with a stray "&" or control character are repaired instead of dropped (Business Standard failed
+    17 of 39 runs).
+  * Old news_scan_twitter_*.json logs are pruned after 30 days.
 """
 
 from __future__ import annotations
@@ -63,7 +75,7 @@ FO_STOCKS: dict[str, list[str]] = {
     "LT":          ["Larsen & Toubro", "Larsen and Toubro", "L&T", r"\bLT\b"],
     "AXISBANK":    ["Axis Bank", "AXISBANK"],
     "BAJFINANCE":  ["Bajaj Finance", "BAJFINANCE"],
-    "TATAMOTORS":  ["Tata Motors", "TATAMOTORS"],
+    "TMPV":        [r"Tata\s+Motors\s+(?:PV|Passenger(?:\s+Vehicles?)?)", "TMPV"],
     "MARUTI":      ["Maruti Suzuki", "Maruti", "MSIL"],
     "SUNPHARMA":   ["Sun Pharma", "Sun Pharmaceutical", "SUNPHARMA"],
     "TITAN":       ["Titan Company", "Titan Ltd", r"\bTITAN\b", r"\bTitan\s+(?:shares?|stocks?|jewell?ery|watches?|eyecare)\b"],
@@ -94,7 +106,7 @@ FO_STOCKS: dict[str, list[str]] = {
     "DIVISLAB":    ["Divi's Lab", "Divis Lab", "DIVISLAB"],
     "EICHERMOT":   ["Eicher Motors", "Royal Enfield", "EICHERMOT"],
     "HEROMOTOCO":  ["Hero MotoCorp", "HEROMOTOCO", "Hero Motor"],
-    "NESTLEIND":   ["Nestle India", "NESTLEIND", "Nestle"],
+    "NESTLEIND":   ["Nestle India", "NESTLEIND"],
     "ULTRACEMCO":  ["UltraTech Cement", "ULTRACEMCO", "UltraTech"],
     "GRASIM":      ["Grasim Industries", "GRASIM", "Grasim"],
     "SBILIFE":     ["SBI Life", "SBILIFE"],
@@ -102,9 +114,7 @@ FO_STOCKS: dict[str, list[str]] = {
     "BANKBARODA":  ["Bank of Baroda", "BANKBARODA", "BOB"],
     "PNB":         ["Punjab National Bank", r"\bPNB\b"],
     "TATACONSUM":  ["Tata Consumer", "TATACONSUM", "Tata Consumer Products"],
-    "IRCTC":       ["IRCTC", r"\bIRCTC\b"],
-    "PBFINTECH":   ["PB Fintech", "Policybazaar", "PBFINTECH"],
-    "ZOMATO":      ["Zomato", "ZOMATO"],
+    "ETERNAL":     ["Zomato", "Blinkit", r"(?-i:\bEternal\b)", "ETERNAL"],
     "PAYTM":       ["Paytm", "One97", "PAYTM"],
     "POLYCAB":     ["Polycab", "POLYCAB"],
     "HAL":         ["Hindustan Aeronautics", r"\bHAL\b"],
@@ -112,9 +122,8 @@ FO_STOCKS: dict[str, list[str]] = {
     "BHEL":        ["Bharat Heavy Electricals", r"\bBHEL\b"],
     "TRENT":       ["Trent", r"\bTRENT\b"],
     "DIXON":       ["Dixon Technologies", "DIXON"],
-    "OIL":         ["Oil India", "OIL Ltd", r"\bOil\s+India\s+(?:shares?|stocks?)?\b"],
+    "OIL":         ["Oil India", r"(?-i:\bOIL\s+Ltd\b)", r"\bOil\s+India\s+(?:shares?|stocks?)?\b"],
     "SAIL":        ["Steel Authority", "SAIL India", r"\bSAIL\b"],
-    "ACC":         ["ACC Limited", "ACC Cement", r"\bACC\b"],
     "NMDC":        ["NMDC", r"\bNMDC\b"],
 }
 
@@ -122,13 +131,13 @@ FO_STOCKS: dict[str, list[str]] = {
 # a unique word or evidence that the stock currently has exchange-listed options.
 FO_STOCKS.update({
     "PERSISTENT": ["Persistent Systems", "PERSISTENT"],
-    "CYIENT": ["Cyient"], "IRFC": ["Indian Railway Finance Corporation", "IRFC"],
+    "IRFC": ["Indian Railway Finance Corporation", "IRFC"],
     "PRESTIGE": ["Prestige Estates", "PRESTIGE"],
     "MCX": ["Multi Commodity Exchange", "MCX"],
     "COROMANDEL": ["Coromandel International", "COROMANDEL"],
     # High-volume active F&O Option stocks
     "AMBER":       ["Amber Enterprises", "AMBER"],
-    "POWERINDIA":  ["Hitachi Energy", "Power India", "POWERINDIA"],
+    "POWERINDIA":  ["Hitachi Energy", "POWERINDIA"],
     "POLICYBZR":   ["Policybazaar", "PB Fintech", "POLICYBZR"],
     "GVT&D":       ["GE Vernova T&D", "GE T&D", "GVT&D"],
     "MOTILALOFS":  ["Motilal Oswal", "MOTILALOFS", "MOSL"],
@@ -142,7 +151,6 @@ FO_STOCKS.update({
     "WAAREEENER":  ["Waaree Energies", "Waaree", "WAAREEENER"],
     "SWIGGY":      ["Swiggy", "SWIGGY"],
     "RVNL":        ["Rail Vikas Nigam", "RVNL"],
-    "IREDA":       ["Indian Renewable Energy", "IREDA"],
     "PAGEIND":     ["Page Industries", "Jockey India", "PAGEIND"],
     "VOLTAS":      ["Voltas", "VOLTAS"],
     "RADICO":      ["Radico Khaitan", "RADICO"],
@@ -163,9 +171,80 @@ FO_STOCKS.update({
     "NHPC":        ["NHPC Limited", "NHPC"],
     "SYRMA":       ["Syrma SGS", "SYRMA"],
 })
+
+# F&O stocks the list was missing (Kite NFO, 20-Dec-2026). Names only where a bare word is ambiguous.
+FO_STOCKS.update({
+    "360ONE": ["360 ONE WAM", "360 ONE", "360ONE"], "ABB": ["ABB India"],
+    "ACUTAAS": ["Acutaas Chemicals", "Acutaas", "ACUTAAS"],
+    "ADANIENSOL": ["Adani Energy Solutions", "Adani Energy", "ADANIENSOL"],
+    "ADANIGREEN": ["Adani Green Energy", "Adani Green", "ADANIGREEN"],
+    "ADANIPOWER": ["Adani Power", "ADANIPOWER"], "AMBUJACEM": ["Ambuja Cements", "Ambuja Cement", "AMBUJACEM"],
+    "ANANDRATHI": ["Anand Rathi Wealth", "Anand Rathi", "ANANDRATHI"], "ANGELONE": ["Angel One", "ANGELONE"],
+    "APARINDS": ["Apar Industries", "APARINDS"], "APLAPOLLO": ["APL Apollo", "APLAPOLLO"],
+    "ASIANPAINT": ["Asian Paints", "ASIANPAINT"], "ASTRAL": ["Astral Ltd", "Astral Pipes", "ASTRAL"],
+    "ATHERENERG": ["Ather Energy", "ATHERENERG"], "AUBANK": ["AU Small Finance Bank", "AU Small Finance", "AU Bank", "AUBANK"],
+    "AUROPHARMA": ["Aurobindo Pharma", "Aurobindo", "AUROPHARMA"],
+    "BAJAJ-AUTO": ["Bajaj Auto", "BAJAJ-AUTO"], "BANDHANBNK": ["Bandhan Bank", "BANDHANBNK"],
+    "BANKINDIA": ["Bank of India", "BANKINDIA"], "BHARATFORG": ["Bharat Forge", "BHARATFORG"],
+    "BIOCON": ["Biocon", "BIOCON"], "BLUESTARCO": ["Blue Star", "BLUESTARCO"],
+    "BOSCHLTD": ["Bosch Ltd", "Bosch India", "BOSCHLTD"], "BRITANNIA": ["Britannia", "BRITANNIA"],
+    "BSE": ["BSE Ltd", "BSE Limited",
+            r"(?-i:(?<!on )(?<!to )(?<!with )(?<!NSE and )(?<!NSE & )(?<!NSE, )(?<!NSE/)\bBSE\b"
+            r"(?!\s*(?:Sensex|SME|Midcap|Smallcap|Small[- ]?cap|Mid[- ]?cap|Large[- ]?cap|IPO|StAR|Star|India\s+INX|"
+            r"\d|:|-listed|listed|filings?|data)|\s*(?:/|,|and|&)\s*NSE))"],
+    "CAMS": ["Computer Age Management", "CAMS"], "CANBK": ["Canara Bank", "CANBK"],
+    "CDSL": ["Central Depository Services", "CDSL"], "CGPOWER": ["CG Power", "CGPOWER"],
+    "CHOLAFIN": ["Cholamandalam Investment", "Cholamandalam", "CHOLAFIN"],
+    "COCHINSHIP": ["Cochin Shipyard", "COCHINSHIP"], "COFORGE": ["Coforge", "COFORGE"],
+    "COLPAL": ["Colgate-Palmolive India", "Colgate Palmolive India", "Colgate India", "COLPAL"],
+    "CONCOR": ["Container Corporation", "Container Corp", "CONCOR"], "CROMPTON": ["Crompton Greaves Consumer", "Crompton", "CROMPTON"],
+    "CUB": ["City Union Bank", "CUB"], "CUMMINSIND": ["Cummins India", "CUMMINSIND"],
+    "DABUR": ["Dabur", "DABUR"], "DELHIVERY": ["Delhivery", "DELHIVERY"],
+    "DMART": ["Avenue Supermarts", "DMart", "D-Mart", "DMART"],
+    "FEDERALBNK": [r"(?-i:\bFederal Bank\b)", "FEDERALBNK"], "FORTIS": ["Fortis Healthcare", "FORTIS"],
+    "GMRAIRPORT": ["GMR Airports", "GMR Airport", "GMRAIRPORT"],
+    "GODFRYPHLP": ["Godfrey Phillips", "GODFRYPHLP"], "GODREJCP": ["Godrej Consumer", "GODREJCP"],
+    "GODREJPROP": ["Godrej Properties", "GODREJPROP"], "HAVELLS": ["Havells", "HAVELLS"],
+    "HDFCAMC": ["HDFC AMC", "HDFC Asset Management", "HDFCAMC"], "HINDZINC": ["Hindustan Zinc", "HINDZINC"],
+    "HYUNDAI": ["Hyundai Motor India", "Hyundai India", "HMIL"],
+    "ICICIGI": ["ICICI Lombard", "ICICIGI"], "ICICILIFE": ["ICICI Prudential Life", "ICICI Pru Life", "ICICI Life", "ICICILIFE"],
+    "IDEA": ["Vodafone Idea", "IDEA"], "IDFCFIRSTB": ["IDFC First Bank", "IDFC First", "IDFCFIRSTB"],
+    "INDIANB": [r"(?-i:\bIndian Bank\b)(?!s\b|\s+(?:stocks|sector|Association|employees))", "INDIANB"],
+    "INDIGO": ["InterGlobe Aviation", "InterGlobe", r"(?-i:\bIndiGo\b)", "INDIGO"],
+    "INDUSTOWER": ["Indus Towers", "INDUSTOWER"], "INOXWIND": ["Inox Wind", "INOXWIND"],
+    "IOC": ["Indian Oil", "IOCL", "IOC"], "JIOFIN": ["Jio Financial", "JIOFIN"],
+    "JSWENERGY": ["JSW Energy", "JSWENERGY"], "KARURVYSYA": ["Karur Vysya", "KARURVYSYA"],
+    "KAYNES": ["Kaynes Technology", "Kaynes", "KAYNES"], "KEI": ["KEI Industries", "KEI"],
+    "KFINTECH": ["KFin Technologies", "KFin Tech", "KFINTECH"], "KPITTECH": ["KPIT Technologies", "KPIT", "KPITTECH"],
+    "LAURUSLABS": ["Laurus Labs", "LAURUSLABS"], "LICHSGFIN": ["LIC Housing", "LICHSGFIN"],
+    "LICI": ["Life Insurance Corporation", "LIC", "LICI"], "LTF": [r"L&T\s+Fin(?:ance)?", "LTF"],
+    "LTM": ["LTIMindtree", "LTIM", "LTM Ltd"], "LUPIN": ["Lupin", "LUPIN"],
+    "MAHABANK": ["Bank of Maharashtra", "MAHABANK"], "MANKIND": ["Mankind Pharma", "MANKIND"],
+    "MAXHEALTH": ["Max Healthcare", "MAXHEALTH"], "MAZDOCK": ["Mazagon Dock", "MAZDOCK"],
+    "MFSL": ["Max Financial", "MFSL"], "MOTHERSON": ["Samvardhana Motherson", "Motherson", "MOTHERSON"],
+    "NAM-INDIA": ["Nippon Life India", "Nippon India AMC", "NAM-INDIA"],
+    "NATIONALUM": ["National Aluminium", "Nalco", "NATIONALUM"], "NAUKRI": ["Info Edge", "Naukri", "NAUKRI"],
+    "NAVINFLUOR": ["Navin Fluorine", "NAVINFLUOR"], "NBCC": ["NBCC"], "NYKAA": ["Nykaa", "FSN E-Commerce", "NYKAA"],
+    "OBEROIRLTY": ["Oberoi Realty", "OBEROIRLTY"], "OFSS": ["Oracle Financial Services", "OFSS"],
+    "PATANJALI": ["Patanjali Foods", "PATANJALI"], "PFC": ["Power Finance Corporation", "Power Finance Corp", "PFC"],
+    "PGEL": ["PG Electroplast", "PGEL"], "PHOENIXLTD": ["Phoenix Mills", "PHOENIXLTD"],
+    "PIIND": ["PI Industries", "PIIND"], "PNBHOUSING": ["PNB Housing", "PNBHOUSING"],
+    "PREMIERENE": ["Premier Energies", "PREMIERENE"], "RBLBANK": ["RBL Bank", "RBLBANK"],
+    "RECLTD": ["REC Ltd", "REC Limited", "RECLTD", "REC"], "SAGILITY": ["Sagility", "SAGILITY"],
+    "SBICARD": [r"SBI\s+Cards?", "SBICARD"], "SHREECEM": ["Shree Cement", "SHREECEM"],
+    "SIEMENS": ["Siemens Ltd", "Siemens India", "SIEMENS"], "SOLARINDS": ["Solar Industries", "SOLARINDS"],
+    "SONACOMS": ["Sona BLW", "Sona Comstar", "SONACOMS"], "SRF": ["SRF"], "SUPREMEIND": ["Supreme Industries", "SUPREMEIND"],
+    "SUZLON": ["Suzlon", "SUZLON"], "TATAELXSI": ["Tata Elxsi", "TATAELXSI"],
+    "TIINDIA": ["Tube Investments", "TIINDIA"], "TORNTPHARM": ["Torrent Pharma", "TORNTPHARM"],
+    "TVSMOTOR": ["TVS Motor", "TVSMOTOR"], "UJJIVANSFB": ["Ujjivan Small Finance", "Ujjivan", "UJJIVANSFB"],
+    "UNIONBANK": ["Union Bank of India", "Union Bank", "UNIONBANK"], "UNITDSPR": ["United Spirits", "UNITDSPR"],
+    "UNOMINDA": ["Uno Minda", "UNOMINDA"], "UPL": ["UPL"], "VBL": ["Varun Beverages", "VBL"],
+    "VMM": ["Vishal Mega Mart", "VMM"], "YESBANK": ["Yes Bank", "YESBANK"], "ZYDUSLIFE": ["Zydus Lifesciences", "Zydus", "ZYDUSLIFE"],
+})
 FO_STOCKS["RELIANCE"] = ["Reliance Industries", "RIL", "RELIANCE"]
 FO_STOCKS["KOTAKBANK"] = ["Kotak Mahindra Bank", "Kotak Bank", "KOTAKBANK"]
 FO_STOCKS["HINDALCO"] = ["Hindalco"]
+FO_STOCKS["POLICYBZR"] = ["Policybazaar", "PB Fintech", "POLICYBZR"]
 
 # ──────────────────────────────────────────────────────────────
 # RSS FEED SOURCES (Configured Feeds; availability is checked per run)
@@ -304,6 +383,18 @@ def _find_first_child(item: ET.Element, tags: list[str]) -> ET.Element | None:
 # ──────────────────────────────────────────────────────────────
 # FETCH RSS FEEDS WITH RETRY LOGIC & ACCURATE DATES
 # ──────────────────────────────────────────────────────────────
+_BARE_AMP = re.compile(rb'&(?!(?:amp|lt|gt|quot|apos|#\d+|#x[0-9a-fA-F]+);)')
+_XML_CTRL = re.compile(rb'[\x00-\x08\x0b\x0c\x0e-\x1f]')
+
+
+def parse_feed_xml(content: bytes) -> ET.Element:
+    """Parse a feed; on a stray '&' or control character repair the bytes once instead of dropping it."""
+    try:
+        return ET.fromstring(content)
+    except ET.ParseError:
+        return ET.fromstring(_XML_CTRL.sub(b'', _BARE_AMP.sub(b'&amp;', content)))
+
+
 def fetch_rss_feed(url: str, max_retries: int = 2) -> list[dict]:
     """Read publication dates and actual publishers, with visible feed failures."""
     error = ''
@@ -311,7 +402,7 @@ def fetch_rss_feed(url: str, max_retries: int = 2) -> list[dict]:
         try:
             resp = requests.get(url, headers={'User-Agent': 'NewsResearchScanner/2.0'}, timeout=12)
             resp.raise_for_status()
-            root = ET.fromstring(resp.content)
+            root = parse_feed_xml(resp.content)
             entries = root.findall('.//item')
             if not entries:
                 entries = root.findall('.//{http://www.w3.org/2005/Atom}entry') or root.findall('.//entry')
@@ -411,6 +502,12 @@ def extract_sentiment(text: str) -> str:
         r'\b(?:all-time|52-week|record|multi-year|fresh)\s+highs?\b',
         r'\b(?:margin\s+expansion|strong\s+q[1-4]|robust\s+growth|turnaround)\b',
         r'\b(?:bonus\s+issue|stock\s+split|share\s+buyback)\b',
+        r'\b(?:retains?|keeps?|reiterates?|maintains?)\s+(?:a\s+|its\s+)?[\'"‘’“”]?(?:buy|outperform|overweight|accumulate|add)\b',
+        r'\b(?:raises?|raised|hikes?|hiked|ups)\s+(?:its\s+|the\s+)?(?:price\s+)?targets?\b',
+        r'\btargets?\s+(?:price\s+)?(?:raised|hiked)\b',
+        r'\b(?:hits?|scales?|touches?|at)\s+(?:a\s+)?(?:new|fresh|record|all-time|52-week|lifetime)\s+(?:peak|high)s?\b',
+        r'\b(?:soars?|surges?|jumps?|zooms?|skyrockets?|rallies|climbs?|spurts?|gains?|rises?|rose|advances?)\s+(?:up\s+)?(?:over\s+|nearly\s+|about\s+|as\s+much\s+as\s+)?\d+(?:\.\d+)?\s*%',
+        r'\bupper\s+circuit\b',
     ]
     negative = [
         r'\bbearish\b',
@@ -419,6 +516,13 @@ def extract_sentiment(text: str) -> str:
         r'\b(?:margins?\s+(?:contraction|squeeze|pressure|contracts?|drops?|falls?))\b',
         r'\b(?:shares?|stocks?|prices?)\s+(?:\w+\s+)*(?:plunges?|slumps?|tumbles?|crashes?|tanks?|dives?|cracks?|falls?|drops?|down)\b',
         r'\b(?:probe|penalty|fined|penalized|lawsuit|dispute|curbs|ban)\b',
+        r'\b(?:retains?|keeps?|reiterates?|maintains?)\s+(?:a\s+|its\s+)?[\'"‘’“”]?(?:sell|underperform|underweight|reduce)\b',
+        r'\b(?:cuts?|slashes?|lowers?|lowered|trims?|trimmed)\s+(?:its\s+|the\s+)?(?:price\s+)?targets?\b',
+        r'\btargets?\s+(?:price\s+)?(?:cut|lowered|slashed|trimmed)\b',
+        r'\b(?:plunges?|slumps?|tumbles?|crashes?|sinks?|tanks?|dives?|plummets?|slides?|falls?|drops?)\s+(?:over\s+|nearly\s+|about\s+|as\s+much\s+as\s+)?\d+(?:\.\d+)?\s*%',
+        r'\b(?:52-week|record|multi-year)\s+lows?\b',
+        r'\blower\s+circuit\b',
+        r'\b(?:outage|services?\s+(?:down|disrupted))\b',
     ]
 
     denial_pattern = r'\b(?:denies?|denied|dismisses?|refutes?|cleared\s+of|no\s+evidence\s+of|untrue|false\s+allegation|rules?\s+out|rejects?)\b'
@@ -617,6 +721,23 @@ def generate_sentiment_excel(results: dict, hours: int, output_dir: Path = Path(
 # ──────────────────────────────────────────────────────────────
 # SAVE EXECUTION LOG
 # ──────────────────────────────────────────────────────────────
+LOG_RETENTION_DAYS = 30
+
+
+def prune_old_logs(output_dir: Path, days: int = LOG_RETENTION_DAYS) -> int:
+    """Delete this scanner's own timestamped JSON logs older than `days` (consumers read only the newest)."""
+    cutoff = time.time() - days * 86400
+    removed = 0
+    for f in output_dir.glob('news_scan_twitter_*.json'):
+        try:
+            if f.stat().st_mtime < cutoff:
+                f.unlink()
+                removed += 1
+        except OSError:
+            pass
+    return removed
+
+
 def save_execution_log(results: dict, hours: int, output_dir: Path = Path('logs'), today_only: bool = False, feed_success: int = 1) -> str:
     output_dir.mkdir(parents=True,exist_ok=True)
     enriched={}
@@ -643,6 +764,7 @@ def save_execution_log(results: dict, hours: int, output_dir: Path = Path('logs'
         'score_definition':'0-100 direction index, 50 neutral; recency-weighted, not a probability or trade recommendation',
         'verification':'Headline heuristics only; publisher identity is not independent event verification',
         'feed_status':dict(FETCH_STATUS),'data':enriched}
+    prune_old_logs(output_dir)
     target=output_dir/f"news_scan_twitter_{now.astimezone(IST).strftime('%Y%m%d_%H%M%S_%f')}.json"
     payload=json.dumps(record,indent=2,ensure_ascii=False)
     target.write_text(payload,encoding='utf-8')
@@ -701,10 +823,11 @@ def entity_mentions(text: str) -> list[tuple[int, int, str, str]]:
     """Prefer specific company names; never match ambiguous words case-insensitively."""
     text = clean_text(text)
     masked = text
-    # These names must not be attributed to their listed parent/bank.
-    for pattern in (r'\bL&T\s+Fin(?:ance)?\b', r'\bKotak\s+(?:MF|Mutual Fund)\b',
-                    r'\bSBI\s+(?:Mutual Fund|MF|Cards?)\b', r'\bJio\s+Financial\b'):
+    # These names must not be attributed to a listed company (L&T Finance, SBI Card and Jio Financial
+    # are now their own F&O stocks and win by the longest match).
+    for pattern in NOT_A_LISTED_STOCK:
         masked = re.sub(pattern, lambda m: ' ' * len(m.group()), masked, flags=re.I)
+    masked = mask_broker_attribution(masked)
 
     # Strip trailing research analyst / broker attribution so the broker isn't mistaken for the stock being covered
     broker_attr = r'[:;–-]\s*(?:Motilal\s+Oswal|MOSL|ICICI\s+(?:Securities|Direct)|Kotak\s+(?:Securities|Equities|Institutional)|HDFC\s+Sec(?:urities)?|Axis\s+(?:Securities|Direct)|Sharekhan|Nuvama|Prabhudas\s+Lilladher|Choice\s+Broking)\b.*$'
@@ -733,6 +856,37 @@ def entity_mentions(text: str) -> list[tuple[int, int, str, str]]:
             selected.append(hit)
     return sorted(selected)
 
+NOT_A_LISTED_STOCK = (
+    r'\bKotak\s+(?:MF|Mutual\s+Fund)\b', r'\bSBI\s+(?:Mutual\s+Fund|MF|Funds)\b',
+    r'\bSBI\s+(?:Securities|Caps?|Capital(?:\s+Markets)?|Research|General(?:\s+Insurance)?)\b',
+    r'\bLT\s+Foods?\b', r'\bL&T\s+Tech(?:nology)?(?:\s+Services)?\b',
+    r'\b(?:Reserve|Central|Exim|Export-Import)\s+Bank\s+of\s+India\b', r'\bWaaree\s+Renewables?\b',
+    r'\bMCX\s+(?:crude|gold|silver|natural\s+gas|copper|zinc|aluminium|aluminum|nickel|lead|bullion|futures?|'
+    r'commodit\w*|cotton|mentha|Bulldex|iCOMDEX|holidays?|timings?|trading\s+hours|market\s+hours)\b', r'\b(?:on|at)\s+(?:the\s+)?MCX\b',
+    r'\bLIC\s+(?:MF|Mutual\s+Fund)\b', r'\bHDFC\s+(?:MF|Mutual\s+Fund)\b',
+)
+
+# Brokers that are also listed F&O stocks: when the headline quotes them as the source of a view,
+# the news is about the stock they cover, not about the broker.
+BROKERS_THAT_ARE_STOCKS = r'\b(?:Motilal\s+Oswal|MOSL|Anand\s+Rathi|Angel\s+One)\b'
+BROKER_OWN_NEWS = (r'\s*(?:Financial\s+Services\s*|Wealth\s*|Share\s*&\s*Stock\s+Brokers\s*)?'
+                   r'(?:shares?|stock|Q[1-4]|results?|share\s+price|net\s+profit|profit|revenue|AMC|IPO|board|'
+                   r'dividend|stake|acquires?|block\s+deal)\b')
+ATTRIBUTION_WORDS = (r"\b(?:says?|said|recommends?|suggests?|picks?|radar|favou?rs?|targets?|retains?|maintains?|"
+                     r"upgrades?|downgrades?|initiates?|sees|expects?|bets?|bullish|bearish|buy|sell|accumulate|"
+                     r"technical|according\s+to|analysts?|brokerage|stocks\s+to\s+(?:buy|watch)|top\s+\d+|'s\s+view)\b")
+
+
+def mask_broker_attribution(text: str) -> str:
+    if not re.search(ATTRIBUTION_WORDS, text, re.I):
+        return text
+    def blank(m: re.Match) -> str:
+        if re.match(BROKER_OWN_NEWS, text[m.end():], re.I):
+            return m.group()
+        return ' ' * len(m.group())
+    return re.sub(BROKERS_THAT_ARE_STOCKS, blank, text, flags=re.I)
+
+
 def match_symbols(title: str, description: str = '') -> list[str]:
     """Require headline evidence; descriptions cannot assign unrelated headlines."""
     return list(dict.fromkeys(hit[2] for hit in entity_mentions(title)))
@@ -741,8 +895,9 @@ def symbol_sentiment(title: str, symbol: str) -> str:
     symbols = match_symbols(title)
     if symbols == [symbol]:
         return extract_sentiment(title)
-    # Only attribute a directional clause if it names exactly this company.
-    clauses = re.split(r';|\bwhile\b|\bwhereas\b', title, flags=re.I)
+    # Only attribute a directional clause if it names exactly this company ("Kotak downgrades TVS Motor,
+    # retains 'Sell' on Hero MotoCorp" -> one clause each).
+    clauses = re.split(r'[;,|]|\bwhile\b|\bwhereas\b|\bbut\b', title, flags=re.I)
     votes = [extract_sentiment(c) for c in clauses if match_symbols(c) == [symbol]]
     directional = set(v for v in votes if v != 'neutral')
     return next(iter(directional)) if len(directional) == 1 else 'neutral'
@@ -823,7 +978,7 @@ def catalyst_for(article: NewsItem | None) -> tuple[str, str]:
         (r'\b(?:auditor|cfo|ceo|md)\s+(?:resigns?|resigned|quits?|fired|ousted)\b', 'Governance / Resignation', 'Headline reports key executive or auditor resignation.'),
         (r'\b(?:default|defaults|insolvency|nclt|bankruptcy|debt\s+distress)\b', 'Debt / Solvency', 'Headline reports debt distress, default or insolvency concerns.'),
         (r'\b(?:upgrade|downgrade|rating|target price|target cut|target raised|buy rating|buy call|target of rs|maintains buy)\b', 'Broker commentary', 'Headline reports broker commentary.'),
-        (r'\b(?:rally|shares rise|shares fall|plunges|tumbles|slumps|surges|jumps|hits? new high|52-week high|record high)\b', 'Price commentary', 'Headline describes price movement; no technical breakout is verified.'),
+        (r'\b(?:rally|shares rise|shares fall|plunges|tumbles|slumps|surges|soars|zooms|jumps|hits? new (?:high|peak)|52-week (?:high|low)|record (?:high|low)|upper circuit|lower circuit)\b', 'Price commentary', 'Headline describes price movement; no technical breakout is verified.'),
     ]
     for pattern, category, explanation in rules:
         if re.search(pattern, title, re.I):
