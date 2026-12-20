@@ -30,13 +30,14 @@ CRON_TZ=Asia/Kolkata
 50 09 * * 1-5 flock -w 300 /tmp/intraday_scan.lock bash -lc 'cd /home/ubuntu/NiftyScanner/STOCK_SWING_V1_updated && PYTHONPATH=/home/ubuntu/NiftyScanner/nifty_v14_7/venv/lib/python3.12/site-packages /usr/bin/python3 src/scanners/run_options_intraday_scan_powerful_sl.py --use-news-candidates --min-score 90 --max-daily-trades 10 --max-trades-per-scan 2 >> /home/ubuntu/NiftyScanner/cron_logs/cron_intraday.log 2>&1'
 20,50 10-14 * * 1-5 flock -w 300 /tmp/intraday_scan.lock bash -lc 'cd /home/ubuntu/NiftyScanner/STOCK_SWING_V1_updated && PYTHONPATH=/home/ubuntu/NiftyScanner/nifty_v14_7/venv/lib/python3.12/site-packages /usr/bin/python3 src/scanners/run_options_intraday_scan_powerful_sl.py --use-news-candidates --min-score 90 --max-daily-trades 10 --max-trades-per-scan 2 >> /home/ubuntu/NiftyScanner/cron_logs/cron_intraday.log 2>&1'
 
-# 8b. MCX Crude Oil Momentum Scan (Volatility-Optimized: 10:00 AM, 05:30 PM, 07:30 PM, 09:00 PM, 10:30 PM IST)
+# 8b. MCX Crude Oil Momentum Scan (10:00 AM, 05:30 PM, 07:30 PM, 09:00 PM IST)
+# 10:30 PM dropped 20-Dec-2026: its side was wrong at the close 61% of the time (Oct-Dec replay, both contracts) and 5 of 8 calls last week
 00 10 * * 1-5 cd /home/ubuntu/NiftyScanner/STOCK_SWING_V1_updated && PYTHONPATH=/home/ubuntu/NiftyScanner/nifty_v14_7/venv/lib/python3.12/site-packages /usr/bin/python3 src/scanners/crude_master_analyzer.py --telegram >> /home/ubuntu/NiftyScanner/cron_logs/cron_crude.log 2>&1
-30 17,19,22 * * 1-5 cd /home/ubuntu/NiftyScanner/STOCK_SWING_V1_updated && PYTHONPATH=/home/ubuntu/NiftyScanner/nifty_v14_7/venv/lib/python3.12/site-packages /usr/bin/python3 src/scanners/crude_master_analyzer.py --telegram >> /home/ubuntu/NiftyScanner/cron_logs/cron_crude.log 2>&1
+30 17,19 * * 1-5 cd /home/ubuntu/NiftyScanner/STOCK_SWING_V1_updated && PYTHONPATH=/home/ubuntu/NiftyScanner/nifty_v14_7/venv/lib/python3.12/site-packages /usr/bin/python3 src/scanners/crude_master_analyzer.py --telegram >> /home/ubuntu/NiftyScanner/cron_logs/cron_crude.log 2>&1
 00 21 * * 1-5 cd /home/ubuntu/NiftyScanner/STOCK_SWING_V1_updated && PYTHONPATH=/home/ubuntu/NiftyScanner/nifty_v14_7/venv/lib/python3.12/site-packages /usr/bin/python3 src/scanners/crude_master_analyzer.py --telegram >> /home/ubuntu/NiftyScanner/cron_logs/cron_crude.log 2>&1
 
-# 8d. MCX Crude Oil Final Daily Summary (00:00 IST Tue-Sat = after each Mon-Fri MCX session close)
-00 00 * * 2-6 cd /home/ubuntu/NiftyScanner/STOCK_SWING_V1_updated && PYTHONPATH=/home/ubuntu/NiftyScanner/nifty_v14_7/venv/lib/python3.12/site-packages /usr/bin/python3 src/scanners/crude_master_analyzer.py --telegram --save-json >> /home/ubuntu/NiftyScanner/cron_logs/cron_crude.log 2>&1
+# 8d. MCX Crude Oil session-close summary (00:00 IST Tue-Sat, after the 23:55 MCX close): levels only, no buy cards; skipped on MCX holidays
+00 00 * * 2-6 cd /home/ubuntu/NiftyScanner/STOCK_SWING_V1_updated && PYTHONPATH=/home/ubuntu/NiftyScanner/nifty_v14_7/venv/lib/python3.12/site-packages /usr/bin/python3 src/scanners/crude_master_analyzer.py --close --telegram --save-json >> /home/ubuntu/NiftyScanner/cron_logs/cron_crude.log 2>&1
 
 # 8c. Intraday Trade Monitor & Target/SL Tracker (Every 2 min from 09:52 AM to 03:30 PM, plus 03:58 PM pre-summary)
 52-58/2 09 * * 1-5 cd /home/ubuntu/NiftyScanner/STOCK_SWING_V1_updated && PYTHONPATH=/home/ubuntu/NiftyScanner/nifty_v14_7/venv/lib/python3.12/site-packages /usr/bin/python3 src/scanners/intraday_trade_monitor.py >> /home/ubuntu/NiftyScanner/cron_logs/cron_intraday_monitor.log 2>&1
@@ -103,3 +104,8 @@ CRON_TZ=Asia/Kolkata
 # ==============================================================================
 50 09 * * 6 /home/ubuntu/NiftyScanner/v16_stage_20261218/.venv/bin/python /home/ubuntu/NiftyScanner/v16_stage_20261218/scripts/auto_kite_auth.py --force >> /home/ubuntu/NiftyScanner/logs/auto_auth_cron.log 2>&1
 00 10 * * 6 cd /home/ubuntu/NiftyScanner/STOCK_SWING_V1_updated && PYTHONPATH=/home/ubuntu/NiftyScanner/nifty_v14_7/venv/lib/python3.12/site-packages /usr/bin/python3 src/scanners/weekend_backtest_engine.py --days 5 >> /home/ubuntu/NiftyScanner/cron_logs/cron_weekend_backtest.log 2>&1
+# V16 health check (Telegram alert if engine/Kite/option-chain data not OK) - added 2026-12-20
+05,20 09 * * 1-5 /home/ubuntu/NiftyScanner/v16_stage_20261218/.venv/bin/python /home/ubuntu/NiftyScanner/v16_stage_20261218/scripts/v16_health_check.py >> /home/ubuntu/NiftyScanner/v16_stage_20261218/logs/health_check.log 2>&1
+00 10-15 * * 1-5 /home/ubuntu/NiftyScanner/v16_stage_20261218/.venv/bin/python /home/ubuntu/NiftyScanner/v16_stage_20261218/scripts/v16_health_check.py >> /home/ubuntu/NiftyScanner/v16_stage_20261218/logs/health_check.log 2>&1
+# V16 nightly rule comparison (replay of the day, current vs candidates, Telegram) - added 2026-12-20
+20 16 * * 1-5 /home/ubuntu/NiftyScanner/v16_stage_20261218/.venv/bin/python /home/ubuntu/NiftyScanner/v16_stage_20261218/scripts/v16_nightly_compare.py >> /home/ubuntu/NiftyScanner/v16_stage_20261218/logs/nightly_compare.log 2>&1

@@ -13,7 +13,17 @@ Features:
     Major Call Resistance, Major Put Support, and Max Pain on the exact same strike set.
   • Ranks and recommends the #1 Best Actionable Strike (ATM Primary + ITM Safe + Hedge)
     with Entry, Stop-Loss, Target 1, Target 2, and Bid-Ask spread audit.
-  • Optional --telegram and --save-json flags for automation.
+  • Optional --telegram and --save-json flags for automation; --close for the session-close summary.
+
+Review fixes 20-Dec-2026:
+  • Capital / risk per lot use the contract size (CRUDEOIL 100 barrels, CRUDEOILM 10): Kite's
+    lot_size is 1 on MCX, so the old figures were 100x too small.
+  • The analysed future is the one the options are written on (Jan options -> Jan future), not
+    simply the nearest future, which can be expiring.
+  • VWAP is the exchange session VWAP from the quote (average_price), candles as a fallback.
+  • No signal is sent when the last trade is stale (market closed, MCX holiday).
+  • NEUTRAL bias sends no trade cards; --close sends levels only, no buy cards.
+  • Options expiring today are skipped: the next series is used.
 
 Usage:
   python src/scanners/crude_master_analyzer.py
@@ -48,6 +58,56 @@ if sys.platform == "win32":
         pass
 
 IST = timezone(timedelta(hours=5, minutes=30))
+CRUDE_MULTIPLIER = {"CRUDEOIL": 100, "CRUDEOILM": 10}   # barrels per lot; Kite's lot_size is 1 on MCX
+STALE_QUOTE_MINUTES = 15                                   # older last trade = market closed / holiday
+
+
+def contract_multiplier(name: str) -> int:
+    return CRUDE_MULTIPLIER.get(str(name or "").upper(), 100)
+
+
+def pick_underlying_future(futs: List[Dict[str, Any]], option_expiry) -> Optional[Dict[str, Any]]:
+    """The future an MCX crude option settles into: the first future expiring on/after the option.
+
+    MCX crude options expire a few days before their future (Jan options 15-Jan, Jan future 19-Jan),
+    so in those days the nearest future is still the expiring month while the options are on the next."""
+    eligible = sorted((f for f in futs if f["_exp"] >= option_expiry), key=lambda f: f["_exp"])
+    return eligible[0] if eligible else (sorted(futs, key=lambda f: f["_exp"])[-1] if futs else None)
+
+
+def pick_option_expiry(expiries, today):
+    """Nearest option expiry AFTER today. On expiry day the old code recommended options that
+    expired within the hour (16-Dec-2026: 7200CE at Rs19 at 22:30); roll to the next series instead."""
+    later = sorted({e for e in expiries if e > today})
+    return later[0] if later else min(expiries)
+
+
+def last_trade_age_minutes(q: Dict[str, Any], now_ist: datetime) -> Optional[float]:
+    """Minutes since the contract last traded (None when Kite gives no time)."""
+    ltt = q.get("last_trade_time") or q.get("timestamp")
+    if not ltt:
+        return None
+    if isinstance(ltt, str):
+        try:
+            ltt = datetime.fromisoformat(ltt)
+        except ValueError:
+            return None
+    if ltt.tzinfo is None:
+        ltt = ltt.replace(tzinfo=IST)
+    return (now_ist - ltt).total_seconds() / 60.0
+
+
+def session_vwap(q: Dict[str, Any], df_5m: "pd.DataFrame", session_date_str: str, fallback: float) -> float:
+    """Exchange session VWAP (quote average_price); else 5-minute candles of the session day."""
+    avg = float(q.get("average_price") or 0.0)
+    if avg > 0:
+        return avg
+    if df_5m is not None and not df_5m.empty:
+        d = df_5m[df_5m["date"].astype(str).str.startswith(session_date_str)]
+        if not d.empty and d["volume"].sum() > 0:
+            tp = (d["high"] + d["low"] + d["close"]) / 3.0
+            return float((d["volume"] * tp).sum() / d["volume"].sum())
+    return fallback
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -131,7 +191,8 @@ def _send_telegram(html_text: str) -> bool:
     return ok
 
 
-def render_crude_signal(p: Dict[str, Any], future: str, chg_pct: float, plans: List[Dict[str, Any]]) -> str:
+def render_crude_signal(p: Dict[str, Any], future: str, chg_pct: float, plans: List[Dict[str, Any]],
+                        close: bool = False) -> str:
     bias = p["bias"]
     icon = {"BULLISH": "🟢", "BEARISH": "🔴"}.get(bias, "⚪")
     ltp, vwap = float(p["future_ltp"]), float(p["vwap"])
@@ -147,47 +208,66 @@ def render_crude_signal(p: Dict[str, Any], future: str, chg_pct: float, plans: L
     ])
     pivots = ui.note(f"Pivots S2 {piv['s2']:.0f} · S1 {piv['s1']:.0f} · P {piv['pivot']:.0f} · R1 {piv['r1']:.0f} · R2 {piv['r2']:.0f}")
     cards = []
-    for i, pl in enumerate([x for x in plans if "HEDGE" not in x["role"].upper()][:2], 1):
+    trade_plans = [] if (close or bias == "NEUTRAL") else [x for x in plans if "HEDGE" not in x["role"].upper()][:2]
+    for i, pl in enumerate(trade_plans, 1):
         cards.append(ui.option_card(
             f"{i} · BUY {ui.short_contract(pl['tradingsymbol'])}", "🟢" if pl["type"] == "CE" else "🔴",
             [ui.plain(pl["role"]).lower(), f"spread {float(pl['spread_pct']):.1f}%", f"OI {int(pl['oi']):,}"],
             float(pl["ltp"]), float(pl["sl"]), float(pl["t1"]), float(pl["t2"]),
             [("1 lot", ui.rupees(float(pl["capital_1lot"]), 0)), ("Loss at stop", ui.rupees(float(pl["risk_1lot"]), 0))]))
-    head = ui.join(ui.header(icon, f"MCX crude · {bias.lower()}",
+    title = f"MCX crude · session close · {bias.lower()}" if close else f"MCX crude · {bias.lower()}"
+    head = ui.join(ui.header(icon, title,
                              f"{ui.short_contract(future)} · conviction {p['conviction']}/100"), market, pivots)
     hedge = next((pl for pl in plans if "HEDGE" in pl["role"].upper()), None)
     closing = []
-    if hedge:
+    if close:
+        closing.append(ui.note("Session closed: levels for the next session, not a trade signal."))
+    elif not trade_plans:
+        closing.append(ui.note("No clear side (bull and bear points equal): no trade."))
+    if hedge and trade_plans:
         closing.append(ui.note(f"Hedge only if price breaks VWAP: {ui.short_contract(hedge['tradingsymbol'])} "
                                f"@ ₹{float(hedge['ltp']):.1f}, stop ₹{float(hedge['sl']):.1f}."))
     closing.append(ui.footer("signal, not advice"))
+    if not cards:
+        return ui.join(head, *closing)
     return ui.scan_message(head, cards, closing)
 
 
-def run_analysis(send_tg: bool = False, save_json: bool = False) -> Dict[str, Any]:
+def run_analysis(send_tg: bool = False, save_json: bool = False, close: bool = False) -> Dict[str, Any]:
     now_ist = datetime.now(IST)
     today = now_ist.date()
     today_str = today.strftime("%Y-%m-%d")
-    from_str = (today - timedelta(days=5)).strftime("%Y-%m-%d")
+    from_str = (today - timedelta(days=7)).strftime("%Y-%m-%d")
 
     kite = _get_kite()
     mcx_insts = kite.instruments("MCX")
 
-    # 1. Dynamically locate active front-month & next-month CRUDEOIL Futures
+    # 1. Active CRUDEOIL futures and options (expiry >= today)
     crude_futs = []
+    crude_opts = []
     for i in mcx_insts:
-        if i.get("name") == "CRUDEOIL" and i.get("instrument_type") == "FUT":
-            exp = _normalize_date(i.get("expiry"))
-            if exp and exp >= today:
-                row = dict(i)
-                row["_exp"] = exp
-                crude_futs.append(row)
-    crude_futs.sort(key=lambda x: x["_exp"])
+        if i.get("name") != "CRUDEOIL":
+            continue
+        exp = _normalize_date(i.get("expiry"))
+        if not exp or exp < today:
+            continue
+        row = dict(i)
+        row["_exp"] = exp
+        if i.get("instrument_type") == "FUT":
+            crude_futs.append(row)
+        elif i.get("instrument_type") in ("CE", "PE"):
+            crude_opts.append(row)
     if not crude_futs:
         raise RuntimeError("No active MCX CRUDEOIL futures contracts found.")
+    if not crude_opts:
+        raise RuntimeError("No active MCX CRUDEOIL option contracts found.")
+    crude_futs.sort(key=lambda x: x["_exp"])
+    nearest_opt_exp = pick_option_expiry([o["_exp"] for o in crude_opts], today)
 
-    active_fut = crude_futs[0]
-    next_fut = crude_futs[1] if len(crude_futs) > 1 else None
+    # The options' own future drives every level below (ATM, VWAP, EMAs, pivots).
+    active_fut = pick_underlying_future(crude_futs, nearest_opt_exp)
+    later = [f for f in crude_futs if f["_exp"] > active_fut["_exp"]]
+    next_fut = later[0] if later else None
     fut_syms = [f"MCX:{active_fut['tradingsymbol']}"]
     if next_fut:
         fut_syms.append(f"MCX:{next_fut['tradingsymbol']}")
@@ -202,6 +282,11 @@ def run_analysis(send_tg: bool = False, save_json: bool = False) -> Dict[str, An
     af_low = float(af_ohlc.get("low", af_ltp) or af_ltp)
     af_close = float(af_ohlc.get("close", af_ltp) or af_ltp)
     af_chg_pct = ((af_ltp - af_close) / af_close * 100.0) if af_close > 0 else 0.0
+    trade_age = last_trade_age_minutes(af_q, now_ist)
+    ltt = af_q.get("last_trade_time")
+    session_date_str = (ltt if isinstance(ltt, datetime) else datetime.fromisoformat(str(ltt))).strftime("%Y-%m-%d") \
+        if ltt else today_str
+    mult = contract_multiplier(active_fut.get("name"))
 
     # 2. Historical 5m & 15m technicals on active front-month future
     bars_5m = kite.historical_data(active_fut["instrument_token"], from_str, today_str, "5minute")
@@ -222,12 +307,7 @@ def run_analysis(send_tg: bool = False, save_json: bool = False) -> Dict[str, An
     rs = gain / loss.replace(0, pd.NA)
     df_15m["rsi"] = (100.0 - (100.0 / (1.0 + rs))).fillna(50.0)
 
-    current_vwap = af_ltp
-    if not df_5m.empty:
-        df_today = df_5m[df_5m["date"].astype(str).str.startswith(today_str)].copy()
-        if not df_today.empty and df_today["volume"].sum() > 0:
-            tp = (df_today["high"] + df_today["low"] + df_today["close"]) / 3.0
-            current_vwap = float((df_today["volume"] * tp).cumsum().iloc[-1] / df_today["volume"].cumsum().iloc[-1])
+    current_vwap = session_vwap(af_q, df_5m, session_date_str, af_ltp)
 
     last_15m = df_15m.iloc[-1]
     ema9 = float(last_15m["ema9"])
@@ -241,19 +321,7 @@ def run_analysis(send_tg: bool = False, save_json: bool = False) -> Dict[str, An
     r2 = pivot + (af_high - af_low)
     s2 = pivot - (af_high - af_low)
 
-    # 3. Dynamically select nearest active CRUDEOIL Option expiry & ATM ±8 strikes
-    crude_opts = []
-    for i in mcx_insts:
-        if i.get("name") == "CRUDEOIL" and i.get("instrument_type") in ("CE", "PE"):
-            exp = _normalize_date(i.get("expiry"))
-            if exp and exp >= today:
-                row = dict(i)
-                row["_exp"] = exp
-                crude_opts.append(row)
-    if not crude_opts:
-        raise RuntimeError("No active MCX CRUDEOIL option contracts found.")
-
-    nearest_opt_exp = min(o["_exp"] for o in crude_opts)
+    # 3. Nearest option expiry, ATM ±8 strikes around its own future
     exp_opts = [o for o in crude_opts if o["_exp"] == nearest_opt_exp]
 
     all_strikes = sorted(set(float(o["strike"]) for o in exp_opts))
@@ -378,7 +446,7 @@ def run_analysis(send_tg: bool = False, save_json: bool = False) -> Dict[str, An
         sl = round(max(0.5, ltp * (1.0 - sl_pct)), 1)
         t1 = round(ltp * 1.25, 1)
         t2 = round(ltp * 1.50, 1)
-        lot = opt["lot_size"]
+        lot = opt["lot_size"] * mult          # barrels per order lot (Kite lot_size is 1 on MCX)
         return {
             "role": label,
             "tradingsymbol": opt["tradingsymbol"],
@@ -388,7 +456,8 @@ def run_analysis(send_tg: bool = False, save_json: bool = False) -> Dict[str, An
             "sl": sl,
             "t1": t1,
             "t2": t2,
-            "lot_size": lot,
+            "lot_size": opt["lot_size"],
+            "barrels_per_lot": lot,
             "capital_1lot": round(ltp * lot, 2),
             "risk_1lot": round((ltp - sl) * lot, 2),
             "bid": opt["bid"],
@@ -439,6 +508,9 @@ def run_analysis(send_tg: bool = False, save_json: bool = False) -> Dict[str, An
 
     summary_payload = {
         "timestamp_ist": now_ist.isoformat(),
+        "mode": "close" if close else "signal",
+        "session_date": session_date_str,
+        "last_trade_age_min": round(trade_age, 1) if trade_age is not None else None,
         "active_future": active_fut["tradingsymbol"],
         "future_ltp": af_ltp,
         "future_change_pct": round(af_chg_pct, 2),
@@ -459,8 +531,12 @@ def run_analysis(send_tg: bool = False, save_json: bool = False) -> Dict[str, An
         "recommended_strikes": plans,
     }
 
-    if send_tg and plans:
-        tg_msg = render_crude_signal(summary_payload, active_fut["tradingsymbol"], af_chg_pct, plans)
+    stale = trade_age is None or trade_age > (90 if close else STALE_QUOTE_MINUTES)
+    if send_tg and stale:
+        age = "unknown" if trade_age is None else f"{trade_age:.0f} min"
+        print(f"⏸️ Telegram skipped: last {active_fut['tradingsymbol']} trade {age} ago (market closed or MCX holiday).")
+    elif send_tg and plans:
+        tg_msg = render_crude_signal(summary_payload, active_fut["tradingsymbol"], af_chg_pct, plans, close=close)
         _send_telegram(tg_msg)
 
     if save_json:
@@ -477,8 +553,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="MCX Crude Oil Master Technical & Options Analyzer")
     parser.add_argument("--telegram", action="store_true", help="Dispatch top strike summary to Telegram")
     parser.add_argument("--save-json", action="store_true", help="Save analysis output to logs/")
+    parser.add_argument("--close", action="store_true", help="Session-close summary: levels only, no buy cards")
     args = parser.parse_args()
-    run_analysis(send_tg=args.telegram, save_json=args.save_json)
+    run_analysis(send_tg=args.telegram, save_json=args.save_json, close=args.close)
 
 
 if __name__ == "__main__":
