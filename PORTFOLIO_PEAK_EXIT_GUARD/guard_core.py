@@ -229,21 +229,28 @@ def company_query_name(symbol: str, name_map: Dict[str, str], kite_name: str = "
 # ──────────────────────────────────────────────────────────────
 # Telegram text
 # ──────────────────────────────────────────────────────────────
+RULE = "━" * 18
+
+
 def summary_lines(results: List[Dict[str, Any]], skipped: List[str]) -> List[str]:
-    order = list(STATUS)
+    """Price-ladder style (shared with STOCK_SWING tg_ui): one group per status, one line per stock:
+    ▫️ STANCAP ₹0.29 · -89% · 🛑 ₹0.23 (-21%)"""
     lines = []
-    for dt in order:
+    for dt in STATUS:
         group = [r for r in results if r["decision_type"] == dt]
         if not group:
             continue
         icon, label = STATUS[dt]
-        lines.append(f"\n{icon} <b>{label}</b> ({len(group)})")
+        short, _, hint = label.partition(" — ")
+        lines.append(f"\n{icon} <b>{short.upper()}</b> · {len(group)}" + (f"\n<i>{hint}</i>" if hint else ""))
         for r in sorted(group, key=lambda r: r.get("pnl_pct", 0)):
             stop = r.get("stop")
-            stop_txt = f"stop ₹{stop:,.2f} ({(stop / r['ltp'] - 1) * 100:+.0f}%)" if stop and r["ltp"] else "stop —"
-            lines.append(f"<code>{r['symbol']:<11}</code> ₹{r['ltp']:,.2f} | P&L {r['pnl_pct']:+.1f}% | {stop_txt}")
+            stop_txt = f" · 🛑 ₹{stop:,.2f} <i>({(stop / r['ltp'] - 1) * 100:+.0f}%)</i>" if stop and r["ltp"] else ""
+            lines.append(f"▫️ <b>{r['symbol']}</b> ₹{r['ltp']:,.2f} · <i>{r['pnl_pct']:+.0f}%</i>{stop_txt}")
     if skipped:
-        lines.append(f"\n❔ <b>Not analysed</b> (no price history): {', '.join(skipped)}")
+        lines.append(f"\n❔ <b>NOT ANALYSED</b> (no price history): {', '.join(skipped)}")
+    lines += ["", RULE, "<i>🛑 = trailing stop: 2.5×ATR below the 60-day closing high, only ever raised. "
+                         "Information, not advice.</i>"]
     return lines
 
 

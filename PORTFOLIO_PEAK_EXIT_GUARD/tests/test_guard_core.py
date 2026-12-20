@@ -150,7 +150,7 @@ def test_summary_groups_by_status_and_lists_skipped():
           {"symbol": "BBB", "decision_type": "DEEP_LOSS", "ltp": 10.0, "pnl_pct": -70.0, "stop": 14.0}]
     text = "\n".join(gc.summary_lines(rs, ["MAHACORP"]))
     assert text.index("DEEP LOSS") < text.index("HOLD")
-    assert "stop ₹14.00 (+40%)" in text and "MAHACORP" in text
+    assert "🛑 ₹14.00 <i>(+40%)</i>" in text and "MAHACORP" in text
 
 
 def test_chunking_keeps_every_line_under_limit():

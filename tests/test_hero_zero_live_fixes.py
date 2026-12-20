@@ -214,4 +214,4 @@ def test_no_stop_scan_card_says_so():
          "recommended_qty": 2, "lot_size": 65, "total_shares": 130, "capital_needed": 3900, "max_risk": 3900,
          "option_symbol": "NIFTY26D2225900PE", "spot_price": 25910}
     text = hero_zero_cards.render_scan("NIFTY", [c], "02:30 PM")
-    assert "Max loss (premium)" in text and "No stop" in text and "none" in text
+    assert "Max loss (premium)" in text and "No stop" in text and "🛑 no stop" in text   # ladder design

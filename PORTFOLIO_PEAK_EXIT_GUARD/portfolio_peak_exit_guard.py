@@ -115,9 +115,11 @@ def build_pre_market_summary(results: list[dict], skipped: list[str] | None = No
     total_val = sum(r.get("held_qty", 0) * r.get("ltp", 0) for r in results)
     total_cost = sum(r.get("held_qty", 0) * r.get("avg_price", 0) for r in results)
     pnl = (total_val / total_cost - 1) * 100 if total_cost > 0 else 0.0
-    header = (f"📊 <b>PORTFOLIO GUARD</b> | {datetime.now().strftime('%d-%b-%Y %I:%M %p')}\n"
-              f"{len(results)} holdings | value ₹{total_val:,.0f} | P&L {pnl:+.1f}%\n"
-              f"<i>Stops = 2.5×ATR below the 60-day closing high, only ever raised. Information, not advice.</i>")
+    header = (f"📊 <b>PORTFOLIO GUARD</b>\n"
+              f"📅 {datetime.now().strftime('%a %d %b · %H:%M')} · {len(results)} holdings\n"
+              f"{gc.RULE}\n"
+              f"▫️ Value  <b>₹{total_val:,.0f}</b>\n"
+              f"▫️ P&L  <b>{pnl:+.1f}%</b>  {'🟢' if pnl >= 0 else '🔴'}")
     return gc.chunk_message(header, gc.summary_lines(results, skipped or []))
 
 
@@ -137,16 +139,19 @@ def send_pre_market_portfolio_summary(kite, results: list[dict], targets: list[d
 
 def build_news_briefing(results: list[dict]) -> str:
     items = [r for r in results if r.get("news", {}).get("items")]
-    lines = [f"📰 <b>PORTFOLIO NEWS</b> | {datetime.now().strftime('%d-%b-%Y %I:%M %p')}",
-             f"{len(items)} of {len(results)} holdings have fresh headlines (last 72h, old/quote pages removed)",
-             "<i>Headlines are leads, not facts: check the exchange filing before acting.</i>"]
-    for r in items:
-        lines.append(f"\n📌 <b>{r['symbol']}</b>")
+    tag_icon = {"results/board meeting": "📅", "corporate action": "💰", "risk": "⚠️"}
+    lines = ["📰 <b>PORTFOLIO NEWS</b>",
+             f"📅 {datetime.now().strftime('%a %d %b · %H:%M')} · {len(items)} of {len(results)} holdings",
+             gc.RULE]
+    for i, r in enumerate(items, 1):
+        lines.append(f"\n<b>{r['symbol']}</b>")
         for it in r["news"]["items"][:3]:
-            tag = f" [{', '.join(it['tags'])}]" if it["tags"] else ""
-            lines.append(f"• {html.escape(it['title'][:140], quote=False)}{tag}")
+            icons = "".join(tag_icon.get(t, "") for t in it["tags"])
+            lines.append(f"{icons or '▫️'} {html.escape(it['title'][:140], quote=False)}")
     if not items:
         lines.append("\nNo fresh company headlines for your holdings.")
+    lines += ["", gc.RULE, "<i>Last 72h; old and quote pages removed. 📅 results/board meeting · 💰 dividend/bonus · "
+                           "⚠️ risk. Headlines are leads, not facts: check the exchange filing.</i>"]
     return "\n".join(lines)
 
 

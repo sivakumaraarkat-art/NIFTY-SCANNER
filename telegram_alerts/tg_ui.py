@@ -1,9 +1,11 @@
 """tg_ui.py — one look for every Telegram message, and one reliable way to send it.
 
-Design rules (mobile first, Telegram HTML):
-  * One status emoji per heading, not per line.
-  * Numbers live in <pre> blocks so columns line up (Telegram renders <pre> monospaced).
-  * Rows stay within ~32 characters so nothing wraps on a phone.
+Design: "price ladder" (chosen by the user 20-Dec-2026), mobile first, Telegram HTML:
+  * Header: icon + BOLD UPPERCASE title, then a 📅 line with date and context, then a ━ rule.
+  * Trades: numbered with keycaps (1️⃣ 2️⃣), levels stacked as the price moves:
+        🏁 T2 (top) · 🎯 T1 · 🔵 BUY · 🛑 SL (bottom), each with % from entry.
+  * Size / capital / risk on one 💼 line; reasons as 💡 / 📰 / 🏦 lines.
+  * Stats as "▫️ label  value" lines; real multi-column tables stay monospaced in <pre>.
   * A whole scan is one message (split only past Telegram's 4096-character limit).
 
 Sending:
@@ -23,7 +25,7 @@ import requests
 
 IST = timezone(timedelta(hours=5, minutes=30))
 WIDTH = 32
-RULE = "━" * 16
+RULE = "━" * 18
 THIN = "┈" * 16
 MAX_LEN = 3900
 
@@ -73,12 +75,53 @@ def tone(v: Optional[float]) -> str:
 # ──────────────────────────────────────────────────────────────
 # Building blocks
 # ──────────────────────────────────────────────────────────────
+_DATEISH = re.compile(r"\b(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b|\d{4}-\d{2}-\d{2}|\d{1,2}:\d{2}")
+KEYCAPS = ["1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣", "8️⃣", "9️⃣", "🔟"]
+
+
 def header(icon: str, title: str, subtitle: str = "") -> str:
-    """Bold title line plus a quiet subtitle line."""
-    out = f"{icon} <b>{esc(title)}</b>"
+    """Icon + bold uppercase title; the subtitle goes on a 📅 line when it carries a date or time."""
+    out = f"{icon} <b>{esc(title.upper())}</b>"
     if subtitle:
-        out += f"\n<i>{esc(subtitle)}</i>"
+        out += f"\n{'📅' if _DATEISH.search(subtitle) else '▸'} {esc(subtitle)}"
     return out
+
+
+def keycap(i: int) -> str:
+    return KEYCAPS[i - 1] if 1 <= i <= len(KEYCAPS) else f"{i}."
+
+
+def score_bar(score, width: int = 10) -> str:
+    """<code>▰▰▰▰▰▰▰▰▰▱</code> 92/100"""
+    try:
+        v = float(score)
+    except (TypeError, ValueError):
+        return ""
+    n = max(0, min(width, round(v / 100 * width)))
+    return f"<code>{'▰' * n}{'▱' * (width - n)}</code> {v:.0f}/100"
+
+
+def ladder(entry: float, sl: Optional[float], targets: Sequence[tuple], *, buy_label: str = "BUY",
+           show_r: bool = False, no_stop_text: str = "no stop · hold") -> str:
+    """Price ladder: targets on top (highest first), the buy in the middle, the stop at the bottom.
+    targets: [(label, price), ...]; zero/None prices are skipped."""
+    def p(x):
+        return f"{(x - entry) / entry * 100:+.0f}%" if entry else ""
+    risk = (entry - sl) if (sl is not None and entry > sl) else None
+    tg = sorted([(lbl, float(px)) for lbl, px in targets if px], key=lambda t: -t[1])
+    lines = []
+    for k, (lbl, px) in enumerate(tg):
+        r = f" · {(px - entry) / risk:.1f}R" if (show_r and risk) else ""
+        lines.append(f"{'🏁' if k == 0 and len(tg) > 1 else '🎯'} <b>₹{px:,.2f}</b>  {esc(lbl)}  <i>{p(px)}{r}</i>")
+    lines.append(f"🔵 <b>₹{entry:,.2f}</b>  {esc(buy_label)}")
+    lines.append(f"🛑 {esc(no_stop_text)}" if sl is None else f"🛑 <b>₹{sl:,.2f}</b>  SL  <i>{p(sl)}</i>")
+    return "\n".join(lines)
+
+
+def money_line(parts: Iterable[tuple]) -> str:
+    """💼 3 lots × 350 · ₹29,610 · risk ₹4,442"""
+    bits = [f"{k} {v}".strip() if k else str(v) for k, v in parts if v not in (None, "")]
+    return "💼 " + " · ".join(esc(b) for b in bits)
 
 
 def table(rows: Sequence[Sequence], align: str = "") -> str:
@@ -98,12 +141,16 @@ def table(rows: Sequence[Sequence], align: str = "") -> str:
 
 
 def kv(pairs: Iterable[tuple]) -> str:
-    """Two-column key/value block."""
-    return table([(k, v) for k, v in pairs], "lr")
+    """Key/value lines: ▫️ Net P&L  <b>+₹1,234</b>"""
+    return "\n".join(f"▫️ {esc(k)}  <b>{esc(v)}</b>" for k, v in pairs if k is not None)
+
+
+LINE_ICONS = {"why": "💡", "news": "📰", "fii/dii": "🏦", "outlook": "🔭", "plan": "🧭", "note": "📝"}
 
 
 def line(label: str, value: str) -> str:
-    return f"<b>{esc(label)}</b> {value}"
+    icon = LINE_ICONS.get(str(label).strip().lower())
+    return f"{icon} {value}" if icon else f"<b>{esc(label)}</b> {value}"
 
 
 def note(text: str) -> str:
@@ -121,15 +168,8 @@ def join(*blocks: Optional[str]) -> str:
 
 
 def levels_table(entry: float, sl: Optional[float], t1: float, t2: Optional[float] = None) -> str:
-    """Entry / Stop / Targets with % from entry, the core of every trade card. sl=None: no stop."""
-    def p(x):
-        return f"{(x - entry) / entry * 100:+.1f}%" if entry else ""
-    rows = [("Entry", f"₹{entry:,.2f}", ""),
-            ("Stop", "none", "hold") if sl is None else ("Stop", f"₹{sl:,.2f}", p(sl)),
-            ("Target 1", f"₹{t1:,.2f}", p(t1))]
-    if t2:
-        rows.append(("Target 2", f"₹{t2:,.2f}", p(t2)))
-    return table(rows, "lrr")
+    """Entry / Stop / Targets as a price ladder (kept under its old name for callers). sl=None: no stop."""
+    return ladder(entry, sl, [("T1", t1), ("T2", t2)])
 
 
 # ──────────────────────────────────────────────────────────────
@@ -242,12 +282,20 @@ def trade_line(result: Optional[float], contract: str, status: str, amount: Opti
 
 
 def option_card(title: str, dot: str, facts: Sequence[str], entry: float, sl: Optional[float], t1: float,
-                t2: Optional[float], sizing: Sequence[tuple], extra: Sequence[str] = ()) -> str:
-    """Standard trade card used by every option alert."""
-    return join(f"{dot} <b>{esc(title)}</b>",
+                t2: Optional[float], sizing: Sequence[tuple], extra: Sequence[str] = (), score=None) -> str:
+    """Standard trade card: keycap + title + dot, score bar, price ladder, 💼 money line, extras.
+    A title starting "3 · " gets the 3️⃣ keycap."""
+    m = re.match(r"^(\d+)\s*·\s*(.*)$", str(title))
+    head = f"{keycap(int(m.group(1)))} <b>{esc(m.group(2))}</b>" if m else f"<b>{esc(title)}</b>"
+    if score is None:
+        sm = next((re.search(r"score\s+(\d+)", str(f)) for f in facts if re.search(r"score\s+(\d+)", str(f))), None)
+        score = sm.group(1) if sm else None
+        facts = [f for f in facts if not re.fullmatch(r"\s*score\s+\d+\s*", str(f))]
+    return join(f"{head}  {dot}",
+                score_bar(score) if score is not None else "",
                 note(" · ".join(str(f) for f in facts if f)) if facts else "",
                 levels_table(entry, sl, t1, t2),
-                kv(sizing) if sizing else "",
+                money_line(sizing) if sizing else "",
                 *extra)
 
 
@@ -257,9 +305,9 @@ def banner(text: str) -> str:
 
 
 def scan_message(head: str, cards: Sequence[str], closing: Sequence[str] = ()) -> str:
-    """Header, cards separated by thin rules, closing notes, footer."""
+    """Header, ━ rule, cards separated by a blank line, ━ rule, closing notes, footer."""
     # Cards are separated by a blank line so split_message() can cut between cards, never inside a <pre>.
-    return join(head, RULE, f"\n\n{THIN}\n".join(cards), RULE, *closing)
+    return join(head, RULE, "\n\n".join(cards), RULE, *closing)
 
 
 _EMOJI = re.compile("[\U0001F000-\U0001FAFF\u2600-\u27BF\u2B00-\u2BFF\uFE0F\u200d]+")

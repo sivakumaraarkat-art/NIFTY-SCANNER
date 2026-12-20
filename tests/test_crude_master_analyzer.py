@@ -124,7 +124,7 @@ def test_stale_quote_sends_nothing(run, capsys):
 def test_close_mode_has_levels_but_no_buy_cards(run, tmp_path):
     late = NOW.replace(hour=23, minute=58)
     p, sent = run(FakeKite(late.date(), late, last_trade_age_min=4), late, send_tg=True, save_json=True, close=True)
-    assert len(sent) == 1 and "session close" in sent[0] and "BUY" not in sent[0]
+    assert len(sent) == 1 and "session close" in sent[0].lower() and "BUY" not in sent[0]
     assert "not a trade signal" in sent[0]
     assert p["mode"] == "close" and p["session_date"] == "2026-12-16"
     assert list((tmp_path / "logs").glob("crude_master_*.json"))

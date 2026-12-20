@@ -1,11 +1,12 @@
 """
 Swing Trade Alert Sender
 Formats and sends swing trade alerts via Telegram.
-Optimized for mobile: compact single-line headers, 22-char dividers, clean tree formatting.
+Price-ladder design (tg_ui): targets above, buy in the middle, stop below.
 Includes MCX Crude Oil futures & options support.
 """
 
 import html
+import re
 import json
 import os
 import sys
@@ -106,44 +107,49 @@ def _pct(x: float, entry: float) -> float:
 
 
 def _swing_levels(entry: float, sl: float, targets: list[tuple[str, float]]) -> str:
-    risk = entry - sl
-    rows = [("Entry", f"₹{entry:,.2f}", "", ""), ("Stop", f"₹{sl:,.2f}", f"{_pct(sl, entry):+.1f}%", "")]
-    for label, t in targets:
-        if t:
-            rows.append((label, f"₹{t:,.2f}", f"{_pct(t, entry):+.1f}%", f"{(t - entry) / risk:.1f}R" if risk > 0 else ""))
-    return ui.table(rows, "lrrr")
+    return ui.ladder(entry, sl, targets, show_r=True)
+
+
+_JUNK_HEADLINE = re.compile(r"share price|stock price|option chain|price target|forecast|prediction|live nse|"
+                            r"live quote|technical analysis|corporate actions?:? latest", re.I)
+
+
+def _short(text: str, n: int) -> str:
+    text = " ".join(str(text).split())
+    return text if len(text) <= n else text[:n].rsplit(" ", 1)[0].rstrip(",;:-") + "…"
 
 
 def render_swing_card(i: int, c: dict) -> str:
     entry, sl = float(c["entry"]), float(c["stop_loss"])
     is_crude = "CRUDE" in str(c["symbol"]).upper()
     seg = c.get("cap_segment", "COMMODITY" if is_crude else "")
-    facts = [ui.plain(c.get("setup", "")), f"score {c.get('score', '—')}", ui.plain(seg) if seg and seg != "UNKNOWN" else ""]
-    blocks = [f"{'🛢️' if is_crude else '🟢'} <b>{i} · BUY {ui.esc(c['symbol'])}</b>",
+    qty = int(c.get("quantity", 1) or 1)
+    facts = [ui.plain(c.get("setup", "")), ui.plain(seg).lower() + " cap" if seg and seg not in ("UNKNOWN", "COMMODITY") else ""]
+    blocks = [f"{ui.keycap(i)} <b>{ui.esc(c['symbol'])}</b>  {'🛢️' if is_crude else '🟢'} BUY",
+              ui.score_bar(c.get("score")),
               ui.note(" · ".join(f for f in facts if f)),
               _swing_levels(entry, sl, [("1 week", float(c.get("target_1", 0))), ("10 days", float(c.get("target_2", 0))),
                                         ("1 month", float(c.get("target_3", 0)))]),
-              ui.kv([("Size", f"{c.get('quantity', 1)} shares"),
-                     ("Capital", ui.rupees(float(c.get("capital_required", entry)), 0)),
-                     ("Loss at stop", ui.rupees((entry - sl) * int(c.get("quantity", 1) or 1), 0))])]
+              ui.money_line([("", f"{qty} shares"), ("", ui.rupees(float(c.get("capital_required", entry)), 0)),
+                             ("risk", ui.rupees((entry - sl) * qty, 0))])]
     reasons = [ui.plain(r) for r in c.get("friendly_reasons", [])[:3]]
     if reasons:
         blocks.append(ui.line("Why", ui.esc(" · ".join(r for r in reasons if r))))
     inst = get_institutional_indicator(c)
     if inst:
         blocks.append(ui.line("FII/DII", ui.esc(ui.plain(inst))))
-    if c.get("predictive_outlook"):
-        blocks.append(ui.line("Outlook", ui.esc(ui.plain(c["predictive_outlook"]))))
     if c.get("news_badge"):
         blocks.append(ui.line("News", ui.esc(ui.plain(c["news_badge"]))))
     for rf in (c.get("news_red_flags") or [])[:1]:
-        blocks.append(ui.note("⚠ " + ui.plain(rf)))
-    for nh in (c.get("news_headlines_with_dates", c.get("news_headlines", [])) or [])[:2]:
-        if isinstance(nh, dict):
-            h = f"{nh.get('date', '')} {nh.get('headline', '')}".strip()
-        else:
-            h = str(nh)
-        blocks.append(ui.note("· " + (h if len(h) <= 80 else h[:77] + "...")))
+        blocks.append("⚠️ " + ui.note(ui.plain(rf)))
+    # one real headline at most: quote/forecast/option-chain pages are not news
+    for nh in (c.get("news_headlines_with_dates", c.get("news_headlines", [])) or []):
+        head = nh.get("headline", "") if isinstance(nh, dict) else str(nh)
+        if not head or _JUNK_HEADLINE.search(head):
+            continue
+        h = f"{nh.get('date', '')} {head}".strip() if isinstance(nh, dict) else head
+        blocks.append(f"📰 <i>{ui.esc(_short(h, 80))}</i>")
+        break
     return ui.join(*blocks)
 
 

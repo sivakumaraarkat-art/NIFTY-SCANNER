@@ -64,8 +64,14 @@ def _send_tg(text: str) -> bool:
     return ui.send(token, chat, text)
 
 
-def _catalyst(c) -> str:
-    """Short, emoji-free reason for the trade."""
+def _short(text: str, n: int) -> str:
+    """Cut at a word boundary with an ellipsis, never mid-word."""
+    text = " ".join(str(text).split())
+    return text if len(text) <= n else text[:n].rsplit(" ", 1)[0].rstrip(",;:-") + "…"
+
+
+def _catalyst(c) -> tuple[str, str]:
+    """(tags, headline): short, emoji-free reason for the trade."""
     raw = str(c.get("sentiment_catalyst", ""))
     tags = []
     if "DUAL CONFIRMED" in raw.upper():
@@ -73,13 +79,12 @@ def _catalyst(c) -> str:
     if "REPEATED CONVICTION" in raw.upper():
         tags.append("repeat signal")
     meta = c.get("meta") or c.get("news_meta") or {}
-    headline = meta.get("headline") or meta.get("title") if isinstance(meta, dict) else None
-    if headline:
-        tags.append(str(headline)[:70])
-    return " · ".join(tags)
+    headline = (meta.get("headline") or meta.get("title")) if isinstance(meta, dict) else None
+    return " · ".join(tags), _short(headline, 75) if headline else ""
 
 
 def render_option_card(i: int, c: dict, is_btst: bool) -> str:
+    """Price-ladder trade card: 1️⃣ SYMBOL STRIKE CE 🟢 BUY / score bar / 🏁 T2 🎯 T1 🔵 BUY 🛑 SL / 💼 / 📰."""
     opt_type = str(c.get("option_type", c.get("type", "CE"))).upper()
     symbol = str(c.get("symbol", "N/A")).upper()
     strike = float(c.get("strike", 0) or 0)
@@ -93,38 +98,113 @@ def render_option_card(i: int, c: dict, is_btst: bool) -> str:
     max_risk = c.get("max_risk")
     gap_risk = c.get("gap_risk")
     dot = "🟢" if opt_type == "CE" else "🔴"
-    facts = [str(c.get("option_symbol", "")), f"score {c.get('score', '—')}"]
+    greeks = []
     if c.get("delta") not in (None, "N/A"):
-        facts.append(f"Δ {abs(float(c['delta'])):.2f}")
+        greeks.append(f"Δ {abs(float(c['delta'])):.2f}")
     if c.get("iv") not in (None, "N/A"):
-        facts.append(f"IV {float(c['iv']):.0f}%")
-    sizing = [("Size", f"{lots} × {lot_size}"), ("Capital", ui.rupees(capital, 0))]
+        greeks.append(f"IV {float(c['iv']):.0f}%")
+    if c.get("dte") not in (None, "N/A"):
+        greeks.append(f"{c['dte']}d to expiry")
+    rr = (t1 - entry) / (entry - sl) if entry > sl > 0 and t1 else None
+    money = [("", f"{lots} lots × {lot_size}"), ("", ui.rupees(capital, 0))]
     if max_risk is not None:
-        sizing.append(("Loss at stop", ui.rupees(float(max_risk), 0)))
+        money.append(("risk", ui.rupees(float(max_risk), 0)))
     if is_btst and gap_risk:
-        sizing.append(("Gap risk 40%", ui.rupees(float(gap_risk), 0)))
+        money.append(("gap risk", ui.rupees(float(gap_risk), 0)))
+    if rr:
+        money.append(("R:R", f"1:{rr:.1f}"))
+    tags, headline = _catalyst(c)
     blocks = [
-        f"{dot} <b>{i} · BUY {ui.esc(symbol)} {strike:,.0f} {opt_type}</b>",
-        ui.note(" · ".join(facts)),
-        ui.levels_table(entry, sl, t1, t2 if is_btst else None),
-        ui.kv(sizing),
+        f"{ui.keycap(i)} <b>{ui.esc(symbol)} {strike:,.0f} {opt_type}</b>  {dot} BUY",
+        ui.score_bar(c.get("score")),
+        ui.ladder(entry, sl or None, [("T1", t1), ("T2", t2 if is_btst else None)]),
+        ui.money_line(money),
+        ui.note(" · ".join(greeks + ([tags] if tags else []))) if (greeks or tags) else "",
+        f"📰 <i>{ui.esc(headline)}</i>" if headline else "",
     ]
-    why = _catalyst(c)
-    if why:
-        blocks.append(ui.line("Why", ui.esc(why)))
     warn = str(c.get("warning_tag", "")).strip()
     if warn:
-        blocks.append(ui.note("⚠ " + ui.plain(warn)))
+        blocks.append("⚠️ " + ui.note(ui.plain(warn)))
     return ui.join(*blocks)
 
 
+# ──────────────────────────────────────────────────────────────
+# Intraday options: the layout the user received until Fri 18-Dec-2026 (commit ae85dec), restored at
+# the user's request on 20-Dec: one header message, then one tree-style card per trade.
+# Only the plan line changed, to state the current intraday exit rules. BTST uses the price ladder.
+# ──────────────────────────────────────────────────────────────
+DIVIDER = "──────────────────────"
+INDEX_SYMBOLS = {"NIFTY", "SENSEX", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"}
+INTRADAY_PLAN = "Exit all at T2 or SL (T1 = checkpoint). Out at 90 min unless up 3%. Flat by 15:25."
+
+
+def render_intraday_messages(selected, *, n_stock=0, n_index=0, batch_id=None) -> list:
+    """[header, card 1, card 2, ...] in the Friday layout."""
+    scan_time = ui.now_ist().strftime("%I:%M %p")
+    header = (
+        "⚡ <b>INTRADAY OPTIONS SCAN</b>\n"
+        f"{DIVIDER}\n"
+        f"🔍 <b>Setups:</b> <code>{len(selected)} Top Ranked ({n_stock} Stocks, {n_index} Index)</code>\n"
+        "🛡️ <b>Shield:</b> <code>4-Layer Dyn SL</code>\n"
+        f"🕒 <b>Time:</b>   <code>{scan_time} IST</code>\n"
+        f"{DIVIDER}\n"
+        "<i>Top algorithmic setups by momentum &amp; liquidity:</i>"
+    )
+    if batch_id:
+        header += f"\n<b>Batch:</b> <code>{html.escape(str(batch_id))}</code>"
+    msgs = [header]
+    for i, c in enumerate(selected, 1):
+        opt_type = str(c.get("option_type", c.get("type", "CE"))).upper()
+        is_call = opt_type == "CE"
+        is_index = str(c.get("symbol", "")).upper() in INDEX_SYMBOLS
+        icon = ("🏛️ " if is_index else "") + ("🟢" if is_call else "🔴")
+        symbol_esc = html.escape(str(c.get("symbol", "N/A")))
+        strike = float(c.get("strike", 0) or 0)
+        contract = html.escape(str(c.get("option_symbol") or f"{symbol_esc} {strike:.0f} {opt_type}"))
+        spot = float(c.get("spot_price", 0) or 0)
+        ltp = float(c.get("ltp", c.get("entry_price", 0)) or 0)
+        sl = float(c.get("powerful_sl", c.get("sl", 0)) or 0)
+        t1 = float(c.get("t1", 0) or 0)
+        t2 = float(c.get("t2", 0) or 0)
+        lots, lot_size = c.get("recommended_qty", 1), c.get("lot_size", 0)
+        capital = float(c.get("capital_needed", 0) or 0)
+        delta, iv = c.get("delta", "N/A"), c.get("iv", "N/A")
+        sl_pts = abs(ltp - sl) if ltp and sl else 0.0
+        t1_pts = abs(t1 - ltp) if ltp and t1 else 0.0
+        t2_pts = abs(t2 - ltp) if ltp and t2 else 0.0
+        warning = str(c.get("warning_tag", "") or "").strip()
+        alt = float(c.get("conservative_strike", 0) or 0)
+        lines = [f"{icon} <b>#{i} BUY {contract}</b>", DIVIDER,
+                 f"⭐ <b>Score:</b> <b>{c.get('score', 0)}/100</b> • ⚡ <b>Delta:</b> <code>{delta}</code> • "
+                 f"<b>IV:</b> <code>{iv}%</code>"]
+        if warning:
+            lines.append(f"🛡️ <b>Shield Tag:</b> <code>{html.escape(warning)}</code>")
+        lines += ["", "💰 <b>TRADE LEVELS</b>"]
+        if spot > 0:
+            lines.append(f"├─ 📊 <b>Spot:</b>    <code>₹{spot:,.2f}</code> (ATM {strike:.0f})")
+        if alt > 0 and alt != strike:
+            lines.append(f"├─ 🛡️ <b>ITM Alt:</b>  <code>{alt:.0f} {opt_type}</code> (High Delta)")
+        lines += [f"├─ 🟢 <b>Entry:</b>   <code>₹{ltp:,.2f}</code>",
+                  f"├─ 🛑 <b>SL:</b>      <code>₹{sl:,.2f}</code> (<b>-{sl_pts:.2f} pts</b>)",
+                  f"├─ 🥇 <b>T1:</b>      <code>₹{t1:,.2f}</code> (<b>+{t1_pts:.2f} pts</b>)",
+                  f"└─ 🥈 <b>T2:</b>      <code>₹{t2:,.2f}</code> (<b>+{t2_pts:.2f} pts</b>)",
+                  "", "📦 <b>POSITION SIZING</b>"]
+        if capital > 0:
+            lines += [f"├─ 🏷️ <b>Lots:</b>    <code>{lots} lots</code> ({lot_size} / lot)",
+                      f"└─ 💵 <b>Capital:</b> <code>₹{capital:,.0f}</code>"]
+        else:
+            lines.append(f"└─ 🏷️ <b>Lots:</b> <code>{lots} lots</code> ({lot_size} / lot)")
+        lines += [DIVIDER, f"⚡ <b>INTRADAY PLAN:</b> <i>{INTRADAY_PLAN}</i>"]
+        msgs.append("\n".join(lines))
+    return msgs
+
+
 def render_options_scan(selected, *, is_btst: bool, batch_id=None, n_stock=0, n_index=0) -> str:
-    title = "BTST overnight" if is_btst else "Intraday options"
+    title = "BTST signals" if is_btst else "Intraday options"
     icon = "🌙" if is_btst else "⚡"
     n = len(selected)
-    sub = f"{n} setup{'s' if n != 1 else ''} · {n_stock} stock, {n_index} index"
-    if batch_id:
-        sub += f" · {batch_id}"
+    sub = f"{ui.now_ist().strftime('%a %d %b · %H:%M')} · {n} setup{'s' if n != 1 else ''}"
+    sub += f" · {n_stock} stock, {n_index} index" if (n_stock or n_index) else ""
     cards = [render_option_card(i, c, is_btst) for i, c in enumerate(selected, 1)]
     if is_btst:
         plan = ("Plan: stock options, sell all at the 09:15 open next day. "
@@ -133,7 +213,8 @@ def render_options_scan(selected, *, is_btst: bool, batch_id=None, n_stock=0, n_
     else:
         plan = ("Plan: exit all at T2 or the stop (T1 is a checkpoint only). Time stop: out at 90 min unless up 3%. "
                 "New entries 10:00-13:00 only; flat by 15:25.")
-    return ui.scan_message(ui.header(icon, title, sub), cards, [ui.note(plan), ui.footer("paper signals, not advice")])
+    return ui.scan_message(ui.header(icon, title, sub), cards,
+                           [ui.note(plan), ui.footer(*(([batch_id] if batch_id else []) + ["paper signals, not advice"]))])
 
 
 def send_options_telegram_alerts(candidates, strategy_name="INTRADAY OPTIONS", *,
@@ -177,6 +258,18 @@ def send_options_telegram_alerts(candidates, strategy_name="INTRADAY OPTIONS", *
     selected = list(candidates) if exact_selection else selected_final
     if exact_selection and len(selected) > 5:
         raise ValueError("BTST exact selection exceeds five contracts")
+
+    if not is_btst:
+        msgs = render_intraday_messages(selected, n_stock=len(stock_cands), n_index=len(index_cands), batch_id=batch_id)
+        header_sent = _send_tg(msgs[0])
+        cards_sent = []
+        for c, card in zip(selected, msgs[1:]):
+            time.sleep(0.3)
+            ok = _send_tg(card)
+            cards_sent.append(ok)
+            if on_delivery is not None:
+                on_delivery(c, ok)
+        return {"header_sent": header_sent, "cards_sent": cards_sent}
 
     message = render_options_scan(selected, is_btst=is_btst, batch_id=batch_id,
                                   n_stock=len(stock_cands), n_index=len(index_cands))

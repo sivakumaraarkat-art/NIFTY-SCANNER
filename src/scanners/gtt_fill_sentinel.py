@@ -168,28 +168,25 @@ def _p(x, base):
 
 def render_target_attached(sym, exchange, qty, avg, product, target, t2, gid):
     """NIFTY Hero-Zero: one sell GTT at 2x, no stop (strategy_rules.HERO_ZERO_NO_STOP_INDICES)."""
-    rows = [("Stop", "none", "hold"), ("Target", f"₹{target:,.2f}", _p(target, avg))]
-    if t2:
-        rows.append(("Watch (4×)", f"₹{t2:,.2f}", _p(t2, avg)))
+    levels = ui.ladder(avg, None, [("Target", target), ("Watch 4×", t2)], buy_label="FILLED",
+                       no_stop_text="no stop · sells at 2× or expiry")
     return ui.join(
         ui.header("🎯", f"Filled · target set · {ui.short_contract(sym)}",
                   f"{qty} @ ₹{avg:,.2f} · {product} · {exchange}"),
         ui.RULE,
-        ui.table(rows, "lrr"),
+        levels,
         ui.kv([("Target GTT", f"#{gid}"), ("Max loss (premium)", ui.rupees(avg * qty, 0))]),
         ui.note("No stop by design: it sells everything at 2× or settles at expiry. The 4× level is only tracked."),
         ui.footer())
 
 
 def render_oco_attached(sym, exchange, qty, avg, product, sl, target, t2, gid, hero_zero):
-    rows = [("Stop", f"₹{sl:,.2f}", _p(sl, avg)), ("Target", f"₹{target:,.2f}", _p(target, avg))]
-    if hero_zero and t2:
-        rows.append(("Watch (4×)", f"₹{t2:,.2f}", _p(t2, avg)))
+    levels = ui.ladder(avg, sl, [("Target", target), ("Watch 4×", t2 if hero_zero else None)], buy_label="FILLED")
     return ui.join(
         ui.header("🛡️", f"Filled & protected · {ui.short_contract(sym)}",
                   f"{qty} @ ₹{avg:,.2f} · {product} · {exchange}"),
         ui.RULE,
-        ui.table(rows, "lrr"),
+        levels,
         ui.kv([("OCO GTT", f"#{gid}"), ("Loss at stop", ui.rupees((avg - sl) * qty, 0))]),
         ui.note("Stop and target sit on Zerodha as one OCO GTT: whichever hits first cancels the other."
                 + (" The 4× level is only tracked, not an order." if hero_zero else "")),
