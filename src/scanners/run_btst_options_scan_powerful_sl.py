@@ -5,10 +5,11 @@ BTST OPTIONS SCANNER — WITH POWERFUL 4-LAYER SL STRATEGY
 Enhancements:
 1. ✅ Live Kite Market Resolution: Real ATM strikes, real live Option LTP & Greeks
 2. ✅ Powerful 4-Layer SL (BTST-optimized, Theta-focused overnight defense)
-3. ✅ Omni-Directional Support: CE for Bullish candidates, PE for Bearish candidates
+3. ✅ Stocks: CE only (stock PE lost money over 10 years; BTST_STOCK_PE_ALLOWED=1 re-enables).
+   Indices: CE or PE with the NIFTY trend
 4. ✅ Index Options Support: NIFTY 50 & BANKNIFTY dynamic contract resolution
 5. ✅ Strict Overnight Theta Filter: Max permissible overnight decay protection
-6. ✅ Exchange Lot-Sizing: Accurate lot-based position sizing via 1% risk rule
+6. ✅ Exchange Lot-Sizing: lot sizing on a 40% overnight gap within BTST_RISK_PCT_OF_ACCOUNT (2%)
 7. ✅ Execution logging to JSON
 8. ✅ Weekend & NSE Holiday Guard
 9. ✅ Mobile-optimized Telegram alert dispatch
@@ -16,8 +17,8 @@ Enhancements:
 Strategy for BTST:
   • Entry: 3:00 PM - 3:25 PM (before market close)
   • Hold: Overnight (T to T+1)
-  • Exit: Next day 9:15 AM - 9:45 AM (via Smart Exit Guide)
-  • Target: +25% (T1), +50% (T2)
+  • Exit: stock options sold at the 09:15 open next day (BTST_STOCK_EXIT_AT_OPEN);
+    index options: stop / T1 / T2, flat by 11:00
 
 Usage:
     python src/scanners/run_btst_options_scan_powerful_sl.py --use-news-candidates --include-nifty --min-score 86
@@ -49,6 +50,11 @@ from btst_batch import (project_root, logs_directory, select_candidates, create_
 ROOT = project_root(__file__)
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+
+try:
+    from src.scanners import strategy_rules as rules
+except ImportError:
+    import strategy_rules as rules  # type: ignore[no-redef]
 
 try:
     from telegram_alerts.options_alert_sender import send_options_telegram_alerts
@@ -285,10 +291,10 @@ def print_btst_results(stock_candidates: list[dict], index_candidates: list[dict
     all_results = []
 
     print("\n" + "=" * 100)
-    print("🌙 BTST OPTIONS SCANNER — POWERFUL 4-LAYER SL STRATEGY (CE & PE)".center(100))
+    print("🌙 BTST OPTIONS SCANNER — POWERFUL 4-LAYER SL STRATEGY (STOCK CE · INDEX CE/PE)".center(100))
     print("=" * 100)
     print(f"\n📅 {now_ist().strftime('%d-%b-%Y %H:%M %p')}")
-    print(f"⚠️  BTST execution window: 3:00 PM - 3:25 PM IST (Next day exit: 9:15 AM)")
+    print(f"⚠️  BTST execution window: 3:00 PM - 3:25 PM IST (Next day: stocks sold at the 9:15 open)")
     print(f"✅ Market hours check: {is_market_hours()}\n")
 
     # Select ONCE. Printing, persistence and Telegram share this ordered selection.
@@ -351,16 +357,14 @@ def print_btst_results(stock_candidates: list[dict], index_candidates: list[dict
     print("""
 1. ✅ BUY at 3:15 PM - 3:25 PM IST (Lock in closing momentum)
 2. ✅ HOLD overnight (T to T+1)
-3. ✅ AT 09:15 AM NEXT MORNING: Check market condition via BTST Smart Exit Guide:
-   • Strong Gap UP (+5%+): Exit 100% at market to lock peak profit!
-   • Gap UP (+2% to +5%): Exit 50% at T1, trail 50% for T2!
-   • Gap FLAT (±1%): Exit at cost (breakeven) or roll!
-   • Gap DOWN: Dynamic Rolling Recovery or Powerful SL protection!
+3. ✅ NEXT MORNING:
+   • STOCK options: SELL 100% at the 09:15 open, whatever the gap (10-year test: best exit).
+   • INDEX options: stop / T1 (book 50%, stop to entry) / T2; flat by 11:00.
 
 ⚠️ KEY ADVANTAGES:
    • Live ATM Contract Precision: Real market prices and live strikes.
    • Overnight Theta Buffer: 4-Layer SL shields against time decay.
-   • Position Sizing by Risk: Never risk more than 1% of account capital.
+   • Position Sizing by Risk: a 40% overnight gap costs at most 2% of the account.
     """)
 
     return all_results
@@ -525,6 +529,13 @@ def main():
     else:
         candidates_input = [(s.strip(), "BULLISH", 70) for s in args.symbols.split(',') if s.strip()]
 
+    if not rules.BTST_STOCK_PE_ALLOWED:
+        dropped = [s[0] for s in candidates_input if "BEARISH" in str(s[1]).upper() and s[0] not in INDEX_SYMBOLS]
+        candidates_input = [s for s in candidates_input
+                            if not ("BEARISH" in str(s[1]).upper() and s[0] not in INDEX_SYMBOLS)]
+        if dropped:
+            print(f"   ⏭️ Stock BTST is CE only (10-year test: stock PE lost money). Skipped bearish: {', '.join(dropped[:12])}")
+
     print("\n🔍 Resolving live market option strikes, quotes & Greeks for BTST...")
     resolved = resolve_all_candidates(
         candidates_input,
@@ -584,7 +595,7 @@ def main():
 Summary:
   • Selected/alerted: {len(all_results)} (Qualified pool: {len(stock_candidates)} stocks, {len(index_candidates)} indices)
   • SL Strategy: Powerful 4-Layer (BTST Theta-optimized)
-  • Risk method: 1% of account per trade, sized on a 40% overnight gap (Lot-aware)
+  • Risk method: {rules.BTST_RISK_PCT_OF_ACCOUNT:g}% of account per trade, sized on a {rules.BTST_GAP_LOSS_PCT:g}% overnight gap (Lot-aware)
   • Expected execution: 3:00 PM - 3:25 PM IST
     """)
 

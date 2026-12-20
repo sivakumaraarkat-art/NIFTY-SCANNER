@@ -40,6 +40,7 @@ load_dotenv(ROOT / ".env")
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from telegram_alerts import tg_ui as ui  # noqa: E402
+from src.scanners import strategy_rules as rules  # noqa: E402
 
 STATE_FILE = ROOT / "database" / "gtt_sentinel_state.json"
 
@@ -73,6 +74,11 @@ HERO_ZERO_SL_LIMIT_GAP = 0.10      # stop-leg limit sits 10% (min Rs0.50) under 
 
 def is_hero_zero_option(sym: str) -> bool:
     return bool(_HERO_ZERO_RE.match(str(sym).upper()))
+
+
+def hero_zero_index(sym: str) -> str:
+    m = _HERO_ZERO_RE.match(str(sym).upper())
+    return m.group(1) if m else ""
 
 
 def _tick_down(x: float) -> float:
@@ -160,6 +166,21 @@ def _p(x, base):
     return f"{(x - base) / base * 100:+.1f}%" if base else ""
 
 
+def render_target_attached(sym, exchange, qty, avg, product, target, t2, gid):
+    """NIFTY Hero-Zero: one sell GTT at 2x, no stop (strategy_rules.HERO_ZERO_NO_STOP_INDICES)."""
+    rows = [("Stop", "none", "hold"), ("Target", f"₹{target:,.2f}", _p(target, avg))]
+    if t2:
+        rows.append(("Watch (4×)", f"₹{t2:,.2f}", _p(t2, avg)))
+    return ui.join(
+        ui.header("🎯", f"Filled · target set · {ui.short_contract(sym)}",
+                  f"{qty} @ ₹{avg:,.2f} · {product} · {exchange}"),
+        ui.RULE,
+        ui.table(rows, "lrr"),
+        ui.kv([("Target GTT", f"#{gid}"), ("Max loss (premium)", ui.rupees(avg * qty, 0))]),
+        ui.note("No stop by design: it sells everything at 2× or settles at expiry. The 4× level is only tracked."),
+        ui.footer())
+
+
 def render_oco_attached(sym, exchange, qty, avg, product, sl, target, t2, gid, hero_zero):
     rows = [("Stop", f"₹{sl:,.2f}", _p(sl, avg)), ("Target", f"₹{target:,.2f}", _p(target, avg))]
     if hero_zero and t2:
@@ -172,6 +193,16 @@ def render_oco_attached(sym, exchange, qty, avg, product, sl, target, t2, gid, h
         ui.kv([("OCO GTT", f"#{gid}"), ("Loss at stop", ui.rupees((avg - sl) * qty, 0))]),
         ui.note("Stop and target sit on Zerodha as one OCO GTT: whichever hits first cancels the other."
                 + (" The 4× level is only tracked, not an order." if hero_zero else "")),
+        ui.footer())
+
+
+def render_target_failed(sym, qty, avg, target, error):
+    return ui.join(
+        ui.header("🚨", f"NO TARGET ORDER · {ui.short_contract(sym)}", f"{qty} @ ₹{avg:,.2f}"),
+        ui.RULE,
+        ui.kv([("Wanted target", f"₹{target:,.2f}"), ("Stop", "none (by design)")]),
+        f"<code>{ui.esc(ui._redact(error))[:300]}</code>",
+        ui.banner("Place the 2× sell GTT by hand."),
         ui.footer())
 
 
@@ -209,8 +240,12 @@ def check_and_attach_oco(kite, verbose=False, hero_zero_only=False):
         sym = cond.get("tradingsymbol")
         gtype = g.get("type", "").lower()
         status = g.get("status", "").lower()
-        if gtype == "two-leg" and status == "active":
+        if status != "active":
+            continue
+        if gtype == "two-leg":
             active_symbols_with_oco.add(sym)
+        elif gtype == "single" and is_hero_zero_option(sym) and any(str(o.get("transaction_type", "")).upper() == "SELL" for o in g.get("orders", []) or []):
+            active_symbols_with_oco.add(sym)   # a target-only sell GTT (NIFTY Hero-Zero, no stop)
 
     if verbose:
         print(f"Active positions in account: {len(positions)}")
@@ -256,6 +291,30 @@ def check_and_attach_oco(kite, verbose=False, hero_zero_only=False):
             sl_limit = round(max(0.05, sl - 0.50), 2)
 
         print(f"\n🚨 NEW FILL DETECTED: {sym} (Qty: {qty} @ ₹{avg_price:.2f})")
+        no_stop = is_hero_zero and not profile and not rules.hero_zero_uses_stop(hero_zero_index(sym))
+        if no_stop:
+            print(f"   🏛️ HERO ZERO MODE (no stop): T1 ₹{target:.2f} (2x, sell all) | T2 ₹{t2:.2f} (4x, tracked)")
+            try:
+                resp = kite.place_gtt(
+                    trigger_type=kite.GTT_TYPE_SINGLE,
+                    tradingsymbol=sym,
+                    exchange=exchange,
+                    trigger_values=[target],
+                    last_price=ltp,
+                    orders=[{"transaction_type": kite.TRANSACTION_TYPE_SELL, "quantity": qty,
+                             "order_type": kite.ORDER_TYPE_LIMIT, "product": product, "price": target}],
+                )
+                gid = resp.get("trigger_id")
+                print(f"🎉 SUCCESS! Target GTT #{gid} attached for {sym} (no stop)")
+                attached[sym] = {"trigger_id": gid, "qty": qty, "avg_price": avg_price, "target": target,
+                                 "sl": None, "t2": t2, "timestamp": datetime.datetime.now().isoformat()}
+                state["attached_ocos"] = attached
+                save_state(state)
+                send_telegram(render_target_attached(sym, exchange, qty, avg_price, product, target, t2, gid))
+            except Exception as ex:
+                print(f"❌ Failed to attach target GTT for {sym}: {ui._redact(ex)}")
+                send_telegram(render_target_failed(sym, qty, avg_price, target, ex))
+            continue
         if is_hero_zero:
             print(f"   🏛️ HERO ZERO MODE: SL ₹{sl:.2f} (-50%, limit ₹{sl_limit:.2f}) | T1 ₹{target:.2f} (2x) | T2 ₹{t2:.2f} (4x, tracked)")
         else:

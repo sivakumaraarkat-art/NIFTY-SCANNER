@@ -477,7 +477,50 @@ def run_btst(hist: Hist, regime: NiftyRegime, data_dir: Path, tokens: dict[str, 
         losses = [(float(r["candles"][0]["open"]) - r["entry"]) / r["entry"] * 100 for r in gap_through]
         report.append(f"\n{len(gap_through)} trades gapped through the stop at the open; average open vs entry "
                       f"{sum(losses) / len(losses):.1f}% (worst {min(losses):.1f}%), against a planned stop of about -15%.")
+    # ── Stock CE only + sell stocks at the 09:15 open (rules from the 10-year test) ──
+    # Only trades with next-morning Kite candles: the audit log has no opening price.
+    def open_price(r):
+        rows = [c for c in r["candles"] if c["date"].time() >= time_type(9, 15)]
+        return float(rows[0]["open"]) if rows else None
+
+    def new_exit(r, t1, t2):
+        if r["symbol"] not in INDEXES and R.BTST_STOCK_EXIT_AT_OPEN:
+            return open_price(r)
+        return simulate_btst(r["candles"], r["entry"], r["sl"], t1, t2)[1]
+
+    def stock_ce(r):
+        return R.btst_side_allowed(r["type"], r["symbol"] in INDEXES, allow_stock_pe=False)
+
+    def all_filters(r):
+        return (r["score"] >= r["min_score"] and index_ok(r) and results_ok(r)
+                and raw_score(r) >= r["min_score"])
+
+    cand = [r for r in trades if r["candles"] and open_price(r) is not None]
+    sides: dict[str, list] = defaultdict(list)
+    for r in cand:
+        old_px = simulate_btst(r["candles"], r["entry"], r["sl"], r["t1"], r["t2"])[1]
+        is_idx = r["symbol"] in INDEXES
+        sides["1. Old rules (recorded size, stop/target to 11:00)"].append(priced(r, old_px, r["old_qty"]))
+        if not is_idx:
+            sides[f"   Stock {r['type']} only, old rules"].append(priced(r, old_px, r["old_qty"]))
+        if stock_ce(r):
+            sides["2. + stock CE only"].append(priced(r, old_px, r["old_qty"]))
+            sides["3. + stocks sold at the 09:15 open"].append(priced(r, new_exit(r, r["t1"], r["t2"]), r["old_qty"]))
+        if not is_idx:
+            sides[f"   Stock {r['type']}, sold at the open"].append(priced(r, open_price(r), r["old_qty"]))
+        if all_filters(r) and stock_ce(r):
+            t1n, t2n = R.btst_targets(r["entry"], r["sl"])
+            lots = R.btst_lots(r["entry"], r["lot_size"], ACCOUNT_SIZE, r["entry"] - r["sl"])
+            if lots > 0:
+                sides["4. All new rules (filters C-E, 40% gap sizing, CE only, open exit)"].append(
+                    priced(r, new_exit(r, t1n, t2n), lots * r["lot_size"]))
+            sides["5. All new rules, recorded size (sizing effect removed)"].append(
+                priced(r, new_exit(r, t1n, t2n), r["old_qty"]))
+    report.append(table(f"Stock CE only + sell at the open ({len(cand)} trades with Kite candles)",
+                        [(k, summarize(v)) for k, v in sorted(sides.items(), key=lambda kv: kv[0].strip())]))
+
     data = {k: summarize(v) for k, v in rows_by_variant.items()}
+    data.update({"ce_open::" + k.strip(): summarize(v) for k, v in sides.items()})
     return "\n".join(report), data
 
 

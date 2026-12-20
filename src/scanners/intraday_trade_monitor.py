@@ -164,7 +164,8 @@ def observe_trades(state: dict[str, Any], signals: dict[str, dict[str, Any]], ki
                 t1, t2, sl = trade["t1"], trade["t2"], trade["stop_loss"]
                 stop = bool(sl and 0 < low <= sl)
                 target2 = bool(t2 and high >= t2)
-                target1 = bool(t1 and high >= t1)
+                # Whole position exits at T2 by default (1-year backtest); INTRADAY_EXIT_TARGET=T1 restores T1.
+                target1 = bool(rules.INTRADAY_EXIT_TARGET == "T1" and t1 and high >= t1)
                 if not (stop or target1 or target2):
                     # Time stop: once, at the first bar TIME_STOP_MINUTES after entry, exit at that
                     # bar's close unless the trade is up TIME_STOP_MIN_GAIN_PCT (backtest: 90 min / +3%).

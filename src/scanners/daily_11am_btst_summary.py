@@ -8,7 +8,7 @@ from datetime import datetime
 from pathlib import Path
 
 from dotenv import load_dotenv
-from btst_batch import IST, project_root, logs_directory, load_batch, now_ist, contract_id
+from btst_batch import IST, INDEX_SYMBOLS, project_root, logs_directory, load_batch, now_ist, contract_id
 
 ROOT = project_root(__file__)
 if str(ROOT) not in sys.path:
@@ -140,7 +140,14 @@ def evaluate_btst_performance(log_dir=None, scan_date=None, *, offline=False, at
         def pct(price):
             return (price - entry) / entry * 100 if entry > 0 else 0.0
 
-        if current is None and not day_open:
+        sell_at_open = rules.BTST_STOCK_EXIT_AT_OPEN and c.get("symbol") not in INDEX_SYMBOLS
+        if sell_at_open:
+            # Stock BTST: the whole position is sold at the 09:15 open, whatever the gap.
+            if day_open > 0:
+                outcome, outcome_price = f"SOLD AT OPEN 🔔 ({pct(day_open):+.1f}%)", day_open
+            else:
+                outcome, outcome_price = "AWAITING OPEN PRICE", None
+        elif current is None and not day_open:
             outcome, outcome_price = "AWAITING QUOTE", None
         elif day_open and day_open <= sl:
             outcome_price = day_open
@@ -187,6 +194,10 @@ def _status_code(outcome: str) -> str:
     o = outcome.upper()
     if "GAPPED" in o:
         return "GAP SL"
+    if "SOLD AT OPEN" in o:
+        return "OPEN EXIT"
+    if "AWAITING OPEN" in o:
+        return "NO OPEN"
     for key, code in (("SL HIT", "SL"), ("TARGET 2", "T2"), ("TARGET 1", "T1"), ("OPEN", "OPEN"), ("AWAITING", "NO QUOTE")):
         if key in o:
             return code
@@ -215,8 +226,9 @@ def format_report(report):
         ui.RULE,
         summary,
         "\n".join(lines) if lines else ui.note("No contracts were selected."),
-        ui.note("GAP SL = opened below the stop and filled at the open. Otherwise the stop is taken before a "
-                "target when both fall in the session range. Net of charges; slippage not included."),
+        ui.note("OPEN EXIT = stock option sold at the 09:15 open. Index: GAP SL = opened below the stop and "
+                "filled at the open; otherwise the stop is taken before a target when both fall in the "
+                "session range. Net of charges; slippage not included."),
         ui.footer("paper"),
     )
 

@@ -36,6 +36,7 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 from telegram_alerts import tg_ui as ui  # noqa: E402
 from telegram_alerts import hero_zero_cards as hz_cards  # noqa: E402
+from src.scanners import strategy_rules as rules  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
@@ -93,6 +94,15 @@ except ImportError:
         return 0.38, -35.0, 1.2
     def implied_volatility(price, spot, strike, t_days):
         return 18.5
+
+
+def _stop_and_risk(ltp: float, qty: int) -> tuple[Optional[float], float]:
+    """(stop, rupee risk). NIFTY runs without a stop (strategy_rules.HERO_ZERO_NO_STOP_INDICES):
+    the risk is then the whole premium paid."""
+    if rules.hero_zero_uses_stop("NIFTY"):
+        sl = round(ltp * 0.50, 2)
+        return sl, round((ltp - sl) * qty, 2)
+    return None, round(ltp * qty, 2)
 
 
 def _normalize_expiry(exp_val: Any) -> Optional[datetime.date]:
@@ -323,8 +333,7 @@ def resolve_nifty_hero_zero_candidates(kite: Optional[Any], account_size: float 
 
             t1 = round(ltp * 2.0, 2)
             t2 = round(ltp * 4.0, 2)
-            sl = round(ltp * 0.50, 2)
-            risk = round((ltp - sl) * tot_qty, 2)
+            sl, risk = _stop_and_risk(ltp, tot_qty)
 
             chg_sign = "+" if spot_change >= 0 else ""
             sent_str = f"BULLISH EXPIRY GAMMA SURGE ({chg_sign}{spot_change:,.0f} pts) 🚀" if spot_change >= 0 else "BULLISH COUNTER-TREND PULLBACK 🚀"
@@ -346,7 +355,8 @@ def resolve_nifty_hero_zero_candidates(kite: Optional[Any], account_size: float 
                 "t2": t2,
                 "sl": sl,
                 "powerful_sl": sl,
-                "sl_risk": ltp - sl,
+                "no_stop": sl is None,
+                "sl_risk": (ltp - sl) if sl is not None else ltp,
                 "potential_profit_t1": (t1 - ltp) * tot_qty,
                 "potential_profit_t2": (t2 - ltp) * tot_qty,
                 "score": best_ce["quality_score"],
@@ -370,8 +380,7 @@ def resolve_nifty_hero_zero_candidates(kite: Optional[Any], account_size: float 
 
             t1 = round(ltp * 2.0, 2)
             t2 = round(ltp * 4.0, 2)
-            sl = round(ltp * 0.50, 2)
-            risk = round((ltp - sl) * tot_qty, 2)
+            sl, risk = _stop_and_risk(ltp, tot_qty)
 
             chg_sign = "+" if spot_change >= 0 else ""
             sent_str = f"BEARISH EXPIRY GAMMA FLUSH ({chg_sign}{spot_change:,.0f} pts) 📉" if spot_change < 0 else "BEARISH HIGH-LEVEL RESISTANCE REVERSAL 📉"
@@ -393,7 +402,8 @@ def resolve_nifty_hero_zero_candidates(kite: Optional[Any], account_size: float 
                 "t2": t2,
                 "sl": sl,
                 "powerful_sl": sl,
-                "sl_risk": ltp - sl,
+                "no_stop": sl is None,
+                "sl_risk": (ltp - sl) if sl is not None else ltp,
                 "potential_profit_t1": (t1 - ltp) * tot_qty,
                 "potential_profit_t2": (t2 - ltp) * tot_qty,
                 "score": best_pe["quality_score"],
@@ -422,7 +432,7 @@ def resolve_nifty_hero_zero_candidates(kite: Optional[Any], account_size: float 
             tot_qty = lots * lot_sz
             t1 = round(ltp * 2.0, 2)
             t2 = round(ltp * 4.0, 2)
-            sl = round(ltp * 0.50, 2)
+            sl, fb_risk = _stop_and_risk(ltp, tot_qty)
             candidates.append({
                 "symbol": "NIFTY",
                 "option_symbol": sym_name,
@@ -435,12 +445,13 @@ def resolve_nifty_hero_zero_candidates(kite: Optional[Any], account_size: float 
                 "recommended_qty": lots,
                 "total_shares": tot_qty,
                 "capital_needed": ltp * tot_qty,
-                "max_risk": (ltp - sl) * tot_qty,
+                "max_risk": fb_risk,
                 "t1": t1,
                 "t2": t2,
                 "sl": sl,
                 "powerful_sl": sl,
-                "sl_risk": ltp - sl,
+                "no_stop": sl is None,
+                "sl_risk": (ltp - sl) if sl is not None else ltp,
                 "potential_profit_t1": (t1 - ltp) * tot_qty,
                 "potential_profit_t2": (t2 - ltp) * tot_qty,
                 "score": 85 if o_type == "CE" else 80,
@@ -552,7 +563,8 @@ def deploy_automated_nifty_gtt(kite: Any, candidate: Dict[str, Any]) -> Optional
         qty_label = f"{qty} shares ({rec_lots} Lots)"
 
         gtt_msg = hz_cards.render_gtt_placed("NIFTY", gtt_id, tradingsymbol, trigger_price, limit_price, qty,
-                                             rec_lots, float(candidate["max_risk"]) if candidate.get("max_risk") is not None else None)
+                                             rec_lots, float(candidate["max_risk"]) if candidate.get("max_risk") is not None else None,
+                                             no_stop=candidate.get("no_stop") is True)
         _send_hero_zero_tg(gtt_msg)
         return gtt_id
     except Exception as e:

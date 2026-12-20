@@ -104,9 +104,9 @@ def test_observe_trades_same_candle_conservative_sl():
         }
     }
 
-    # Spike candle from 7.5 to 11.0 in same minute
+    # Spike candle from 7.5 to 11.6 in same minute: stop and the exit target (T2 = 11.5) both touched
     candles = [
-        {"date": "2026-11-04T10:05:00+05:30", "open": 9.5, "high": 11.0, "low": 7.5, "close": 8.5},
+        {"date": "2026-11-04T10:05:00+05:30", "open": 9.5, "high": 11.6, "low": 7.5, "close": 8.5},
     ]
 
     kite = FakeKite({1002: candles})

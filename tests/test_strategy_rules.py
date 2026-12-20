@@ -100,10 +100,14 @@ def test_monitor_applies_time_stop_and_records_charges():
 
 # ── BTST ─────────────────────────────────────────────────────
 def test_btst_lots_sized_on_gap_risk():
-    # premium 10, lot 500: 40% gap = Rs2,000/lot -> Rs5,000 budget allows 2 lots
-    assert R.btst_lots(10.0, 500, 500000, sl_risk=1.5) == 2
-    # premium 100, lot 150: 40% gap = Rs6,000/lot > Rs5,000 budget -> skip
-    assert R.btst_lots(100.0, 150, 500000, sl_risk=15.0) == 0
+    assert R.BTST_RISK_PCT_OF_ACCOUNT == 2.0
+    # premium 10, lot 500: 40% gap = Rs2,000/lot -> Rs10,000 budget (2%) allows 5 lots
+    assert R.btst_lots(10.0, 500, 500000, sl_risk=1.5) == 5
+    # premium 100, lot 150: 40% gap = Rs6,000/lot -> 1 lot at 2%, skipped at the old 1%
+    assert R.btst_lots(100.0, 150, 500000, sl_risk=15.0) == 1
+    assert R.btst_lots(100.0, 150, 500000, sl_risk=15.0, risk_pct=1.0) == 0
+    # premium 200, lot 150: 40% gap = Rs12,000/lot > Rs10,000 budget -> skip
+    assert R.btst_lots(200.0, 150, 500000, sl_risk=30.0) == 0
 
 
 def test_btst_targets_follow_final_stop():
@@ -145,3 +149,129 @@ def test_btst_audit_ignores_quotes_from_the_scan_session():
     assert not quote_after_scan({"last_trade_time": "2026-12-18 15:29:59"}, "2026-12-18")   # weekend run
     assert quote_after_scan({"last_trade_time": "2026-12-21 10:59:00"}, "2026-12-18")
     assert not quote_after_scan({}, "2026-12-18")
+
+
+def test_intraday_premium_floor_has_no_big_lot_exception():
+    import inspect
+    from src.scanners import options_data_provider as odp
+
+    assert R.INTRADAY_MIN_PREMIUM == 3.50
+    src = inspect.getsource(odp.resolve_option_candidate)
+    assert "min_premium = rules.INTRADAY_MIN_PREMIUM" in src
+    assert "1.80 if" not in src
+
+
+# ── BTST: stock CE only, stocks sold at the open (10-year test, 19-Dec-2026) ──
+def _cand(symbol, opt_type, score=90):
+    return {"symbol": symbol, "option_type": opt_type, "score": score,
+            "option_symbol": f"{symbol}26DEC100{opt_type}", "spread_pct": 1, "open_interest": 1}
+
+
+def test_btst_stock_pe_blocked_index_pe_kept():
+    assert R.BTST_STOCK_PE_ALLOWED is False
+    assert R.btst_side_allowed("CE", is_index=False)
+    assert not R.btst_side_allowed("PE", is_index=False)
+    assert R.btst_side_allowed("PE", is_index=True)
+    assert R.btst_side_allowed("PE", is_index=False, allow_stock_pe=True)
+
+
+def test_btst_selection_drops_stock_pe():
+    import sys
+    sys.path.insert(0, "src/scanners")
+    from btst_batch import select_candidates
+
+    stocks = [_cand("SBIN", "PE", 98), _cand("INFY", "CE", 95), _cand("TCS", "PE", 94), _cand("ITC", "CE", 92)]
+    picked = select_candidates(stocks, [_cand("NIFTY", "PE", 91)])
+    assert [(c["symbol"], c["option_type"]) for c in picked] == [("INFY", "CE"), ("ITC", "CE"), ("NIFTY", "PE")]
+    old = select_candidates(stocks, [], allow_stock_pe=True)
+    assert {c["option_type"] for c in old} == {"CE", "PE"}
+
+
+class _FakeKite:
+    def __init__(self, quotes):
+        self.quotes = quotes
+
+    def quote(self, keys):
+        return self.quotes
+
+
+def _btst_batch(tmp_path, scan_date, cands):
+    import json
+    for c in cands:
+        c.update({"ltp": 10.0, "entry_price": 10.0, "recommended_qty": 1, "lot_size": 100,
+                  "t1": 11.5, "t2": 12.5, "powerful_sl": 8.5})
+    (tmp_path / f"btst_alert_batch_{scan_date.replace('-', '')}.json").write_text(json.dumps({
+        "schema_version": 1, "batch_id": "BTST-T", "scan_date": scan_date, "created_at": scan_date,
+        "source_log": "x", "selected_candidates": cands, "telegram_delivery": {}}))
+
+
+def test_11am_summary_sells_stock_btst_at_open(tmp_path):
+    import sys
+    sys.path.insert(0, "src/scanners")
+    from daily_11am_btst_summary import evaluate_btst_performance
+
+    _btst_batch(tmp_path, "2026-12-18", [_cand("INFY", "CE"), _cand("NIFTY", "CE")])
+    q = lambda o, h, l, c: {"last_price": c, "last_trade_time": "2026-12-21 10:59:00",
+                            "ohlc": {"open": o, "high": h, "low": l}}
+    kite = _FakeKite({"NFO:INFY26DEC100CE": q(10.8, 13.0, 8.0, 9.0),     # T2 and SL in range: ignored
+                      "NFO:NIFTY26DEC100CE": q(10.2, 12.0, 9.9, 11.0)})  # index keeps stop/targets
+    at = datetime(2026, 12, 21, 11, 0, tzinfo=IST)
+    rep = evaluate_btst_performance(tmp_path, "2026-12-18", at=at, kite=kite)
+    infy, nifty = rep["trades"]
+    assert infy["outcome"].startswith("SOLD AT OPEN") and infy["outcome_price"] == 10.8
+    assert round(infy["rule_pnl"], 2) == 80.0
+    assert nifty["outcome"].startswith("TARGET 1") and nifty["outcome_price"] == 11.5
+
+
+# ── Intraday rules from the 1-year backtest (20-Dec-2026) ──
+def test_intraday_entry_window_starts_at_10():
+    assert not R.intraday_entry_allowed(time(9, 50))
+    assert R.intraday_entry_allowed(time(10, 0))
+    assert R.intraday_entry_allowed(time(10, 20))
+
+
+def test_vwap_confirmation():
+    assert R.vwap_confirms("BULLISH", 101, 100)
+    assert not R.vwap_confirms("BULLISH", 99, 100)
+    assert R.vwap_confirms("BEARISH", 99, 100)
+    assert not R.vwap_confirms("BEARISH", 101, 100)
+    assert R.vwap_confirms("BULLISH", 99, 0)            # no VWAP in the quote: do not block
+    assert R.vwap_confirms("BULLISH", 99, 100, enabled=False)
+
+
+def test_monitor_exits_at_t2_not_t1():
+    from src.scanners.intraday_trade_monitor import observe_trades
+
+    assert R.INTRADAY_EXIT_TARGET == "T2"
+    start = datetime(2026, 12, 21, 10, 20, 19, tzinfo=IST)
+    sig = {"option_symbol": "INFY26DEC1600CE", "symbol": "INFY", "trade_date": "20261221", "status": "OPEN",
+           "signal_time": start.isoformat(), "entry_price": 10.0, "stop_loss": 9.0, "t1": 11.4, "t2": 12.4,
+           "lots": 1, "lot_size": 100}
+
+    class K:
+        def instruments(self, ex):
+            return [{"tradingsymbol": "INFY26DEC1600CE", "instrument_token": 1}]
+
+        def historical_data(self, tok, a, b, iv):
+            t0 = start.replace(second=0) + timedelta(minutes=1)
+            return [bar(t0, 10, 11.6, 9.8, 11.5),                                # T1 touched: no exit
+                    bar(t0 + timedelta(minutes=1), 11.5, 12.6, 11.2, 12.5)]       # T2 hit
+
+    state = {"trades": {}}
+    observe_trades(state, {"x": dict(sig)}, K(), start + timedelta(minutes=5))
+    t = state["trades"]["x"]
+    assert t["close_reason"] == "T2_HIT" and t["close_price"] == 12.4
+
+
+def test_session_vwap_fallback_from_minute_candles():
+    import sys
+    sys.path.insert(0, "src/scanners")
+    from run_options_intraday_scan_powerful_sl import session_vwap_from_candles
+
+    class K:
+        def historical_data(self, tok, a, b, iv):
+            return [{"high": 101, "low": 99, "close": 100, "volume": 100},
+                    {"high": 111, "low": 109, "close": 110, "volume": 300}]
+
+    assert abs(session_vwap_from_candles(K(), 1) - 107.5) < 1e-9
+    assert session_vwap_from_candles(None, 1) == 0.0

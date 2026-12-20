@@ -71,7 +71,8 @@ def test_nifty_hero_zero_quality_strike_structure():
     assert best["entry_price"] > 0
     assert best["t1"] == round(best["entry_price"] * 2.0, 2), "Target 1 must be 2x (+100%)"
     assert best["t2"] == round(best["entry_price"] * 4.0, 2), "Target 2 must be 4x (+300%)"
-    assert best["sl"] == round(best["entry_price"] * 0.50, 2), "Stop Loss must be 50% cap"
+    assert best["sl"] is None and best["no_stop"] is True, "NIFTY Hero-Zero runs without a stop"
+    assert best["max_risk"] == round(best["entry_price"] * best["total_shares"], 2), "risk = whole premium"
     assert best["lot_size"] == 65, "Nifty lot size must be 65"
     assert best["total_shares"] == best["recommended_qty"] * best["lot_size"]
 
@@ -90,13 +91,13 @@ def test_nifty_hero_zero_quality_strike_structure():
         assert c["entry_price"] > 0
         assert c["t1"] == round(c["entry_price"] * 2.0, 2), "Target 1 must be 2x (+100%)"
         assert c["t2"] == round(c["entry_price"] * 4.0, 2), "Target 2 must be 4x (+300%)"
-        assert c["sl"] == round(c["entry_price"] * 0.50, 2), "Stop Loss must be 50% cap"
+        assert c["sl"] is None and c["no_stop"] is True, "NIFTY Hero-Zero runs without a stop"
         assert c["lot_size"] == 65, "Nifty lot size must be 65"
         assert c["total_shares"] == c["recommended_qty"] * c["lot_size"]
 
 
 def test_hero_zero_evaluation_target_hit(tmp_path, monkeypatch):
-    """Test 3:50 PM evaluation logic when Target 1 and Target 2 are hit."""
+    """T1 sells the whole position (the Zerodha GTT); a later 4x is only tracked."""
     candidate = {
         "symbol": "SENSEX",
         "option_symbol": "SENSEX26O2273400CE",
@@ -126,9 +127,9 @@ def test_hero_zero_evaluation_target_hit(tmp_path, monkeypatch):
 
     assert ev["t1_hit"] is True
     assert ev["t2_hit"] is True
-    assert "MULTIBAGGER" in ev["outcome"]
+    assert "SOLD ALL" in ev["outcome"] and "4X" in ev["outcome"]
     assert ev["peak_high"] == 130.0
-    assert ev["pnl"] > 0, "Trade must be profitable when T1 and T2 hit"
+    assert ev["pnl"] == (60.0 - 30.0) * 40, "whole position sold at T1"
 
 
 def test_hero_zero_evaluation_stop_loss(tmp_path, monkeypatch):
@@ -197,8 +198,8 @@ def test_hero_zero_chronological_sl_before_target():
     assert ev["pnl"] == -(20.0 - 10.0) * 40
 
 
-def test_hero_zero_t1_hit_runner_trailed_to_cost():
-    """Verify that when T1 is hit, Lot 1 books +100% and Lot 2 trails to cost (breakeven)."""
+def test_hero_zero_t1_sells_all_no_runner():
+    """T1 sells all 130 shares at 2x; a later drop below cost changes nothing."""
     candidate = {
         "symbol": "NIFTY",
         "option_symbol": "NIFTY26OCT22800CE",
@@ -207,7 +208,8 @@ def test_hero_zero_t1_hit_runner_trailed_to_cost():
         "entry_price": 20.0,
         "t1": 40.0,
         "t2": 80.0,
-        "sl": 10.0,
+        "sl": None,
+        "no_stop": True,
         "lot_size": 65,
         "recommended_qty": 2,
     }
@@ -215,9 +217,7 @@ def test_hero_zero_t1_hit_runner_trailed_to_cost():
     class MockKiteRunner:
         def historical_data(self, token, from_dt, to_dt, interval):
             return [
-                # Candle 1: surges to 45.0 (T1 hit!)
                 {"date": datetime(2026, 10, 27, 15, 12), "open": 20.0, "high": 45.0, "low": 19.0, "close": 42.0},
-                # Candle 2: retraces and drops below entry (trails to breakeven)
                 {"date": datetime(2026, 10, 27, 15, 22), "open": 35.0, "high": 36.0, "low": 18.0, "close": 19.0},
             ]
 
@@ -227,11 +227,47 @@ def test_hero_zero_t1_hit_runner_trailed_to_cost():
     assert ev["t1_hit"] is True
     assert ev["t2_hit"] is False
     assert ev["sl_hit"] is False
-    assert ev["runner_be_hit"] is True
-    assert "TRAILED AT COST" in ev["outcome"]
-    # Total shares = 130. Lot 1 (65) made (40 - 20) = +1300. Lot 2 exited at cost (0). Net PnL = +1300 (+50% ROI on 2600 capital)
-    assert ev["pnl"] == 1300.0
-    assert ev["pnl_pct"] == 50.0
+    assert ev["runner_be_hit"] is False
+    assert ev["pnl"] == (40.0 - 20.0) * 130
+    assert ev["pnl_pct"] == 100.0
+
+
+def test_nifty_no_stop_holds_through_dip_to_settlement():
+    """NIFTY alert without a stop: a -60% dip does not stop it out; it settles at the last price."""
+    candidate = {
+        "symbol": "NIFTY", "option_symbol": "NIFTY26D2225900PE", "strike": 25900.0, "option_type": "PE",
+        "entry_price": 30.0, "t1": 60.0, "t2": 120.0, "sl": None, "no_stop": True, "lot_size": 65, "recommended_qty": 2,
+    }
+
+    class MockKiteDip:
+        def historical_data(self, token, from_dt, to_dt, interval):
+            return [
+                {"date": datetime(2026, 12, 22, 14, 40), "open": 30.0, "high": 31.0, "low": 12.0, "close": 14.0},
+                {"date": datetime(2026, 12, 22, 15, 29), "open": 30.0, "high": 42.0, "low": 29.0, "close": 41.0},
+            ]
+
+    instruments = [{"tradingsymbol": "NIFTY26D2225900PE", "instrument_token": 777333}]
+    ev = evaluate_candidate_performance(candidate, MockKiteDip(), datetime(2026, 12, 22, 14, 30), instruments)
+    assert ev["sl_hit"] is False and ev["t1_hit"] is False
+    assert ev["no_stop"] is True
+    assert "EXPIRED" in ev["outcome"]
+    assert ev["pnl"] == (41.0 - 30.0) * 130
+
+
+def test_old_nifty_alert_with_stop_is_still_graded_with_its_stop():
+    """Logs written before the change carry sl=50%: they keep that stop when re-graded."""
+    candidate = {
+        "symbol": "NIFTY", "option_symbol": "NIFTY26D2225900PE", "strike": 25900.0, "option_type": "PE",
+        "entry_price": 30.0, "t1": 60.0, "t2": 120.0, "sl": 15.0, "lot_size": 65, "recommended_qty": 2,
+    }
+
+    class MockKiteDip:
+        def historical_data(self, token, from_dt, to_dt, interval):
+            return [{"date": datetime(2026, 12, 22, 14, 40), "open": 30.0, "high": 31.0, "low": 12.0, "close": 14.0}]
+
+    instruments = [{"tradingsymbol": "NIFTY26D2225900PE", "instrument_token": 777334}]
+    ev = evaluate_candidate_performance(candidate, MockKiteDip(), datetime(2026, 12, 22, 14, 30), instruments)
+    assert ev["sl_hit"] is True and ev["pnl"] == -(30.0 - 15.0) * 130
 
 
 if __name__ == "__main__":
@@ -246,6 +282,6 @@ if __name__ == "__main__":
     print("  ✓ test_hero_zero_evaluation_stop_loss passed")
     test_hero_zero_chronological_sl_before_target()
     print("  ✓ test_hero_zero_chronological_sl_before_target passed")
-    test_hero_zero_t1_hit_runner_trailed_to_cost()
-    print("  ✓ test_hero_zero_t1_hit_runner_trailed_to_cost passed")
-    print("All 6 Hero-Zero tests passed successfully! 🎉")
+    test_hero_zero_t1_sells_all_no_runner()
+    print("  ✓ test_hero_zero_t1_sells_all_no_runner passed")
+    print("Hero-Zero tests passed")

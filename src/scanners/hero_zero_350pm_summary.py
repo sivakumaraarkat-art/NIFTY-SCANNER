@@ -200,13 +200,12 @@ def evaluate_candidate_performance(
     scan_time: datetime,
     exchange_instruments: List[Dict[str, Any]],
 ) -> Dict[str, Any]:
-    """Evaluate performance of a single Hero-Zero recommendation against actual minute candles.
+    """Grade one Hero-Zero alert the way Zerodha executes it, on actual minute candles.
 
-    Uses chronological candle-by-candle simulation:
-      - Once Stop Loss is hit (-50%), trade exits immediately.
-      - If Target 1 is hit (+100%), 50% is booked, and runner SL is trailed to Breakeven (entry).
-      - If runner hits Target 2 (+300%), second half is booked (Multibagger!).
-      - If runner hits Breakeven, it exits at cost (preserving 100% of T1 profit).
+    The fill sentinel sells the WHOLE position at Target 1 (2x) with one GTT; Target 2 (4x) is only
+    tracked. A stop (-50%) applies only when the alert carried one: NIFTY alerts run without a stop
+    (strategy_rules.HERO_ZERO_NO_STOP_INDICES) and otherwise settle at expiry.
+      - Stop and target in the same minute: a red candle counts as the stop, a green one as the target.
     """
     sym = c.get("symbol", "SENSEX")
     opt_sym = c.get("option_symbol", "")
@@ -215,11 +214,11 @@ def evaluate_candidate_performance(
     entry_price = float(c.get("entry_price") or c.get("ltp") or 25.0)
     t1 = float(c.get("t1") or round(entry_price * 2.0, 2))
     t2 = float(c.get("t2") or round(entry_price * 4.0, 2))
-    sl = float(c.get("sl") or round(entry_price * 0.50, 2))
+    no_stop = c.get("no_stop") is True or ("sl" in c and c.get("sl") is None)
+    sl = None if no_stop else float(c.get("sl") or round(entry_price * 0.50, 2))
     lot_size = int(c.get("lot_size", 20 if sym == "SENSEX" else 65))
     lots = int(c.get("recommended_qty", 2))
     tot_qty = lot_size * lots
-    half_qty = tot_qty / 2.0
 
     peak_high = entry_price
     min_low = entry_price
@@ -275,12 +274,10 @@ def evaluate_candidate_performance(
         except Exception:
             pass
 
-    # Chronological minute-by-minute simulation
-    state = "OPEN"
     pnl = 0.0
-
     if candles:
         settlement_price = float(candles[-1].get("close", 0.05))
+        state = "OPEN"
         for cd in candles:
             cd_dt = cd["date"] if isinstance(cd["date"], datetime) else datetime.fromisoformat(str(cd["date"]))
             c_time = cd_dt.strftime("%H:%M")
@@ -288,107 +285,53 @@ def evaluate_candidate_performance(
             l = float(cd["low"])
             peak_high = max(peak_high, h)
             min_low = min(min_low, l)
-
-            if state == "OPEN":
-                # Handle single-candle extreme volatility (both SL and T1 touched)
-                if l <= sl and h >= t1:
-                    op = float(cd.get("open", entry_price))
-                    cl = float(cd.get("close", entry_price))
-                    if cl < op:
-                        sl_hit = True
-                        sl_time = c_time
-                        state = "CLOSED_SL"
-                        pnl = -(entry_price - sl) * tot_qty
-                        break
-                    else:
-                        t1_hit = True
-                        t1_time = c_time
-                        pnl += (t1 - entry_price) * half_qty
-                        state = "HALF_BOOKED"
-                        if h >= t2:
-                            t2_hit = True
-                            t2_time = c_time
-                            pnl += (t2 - entry_price) * half_qty
-                            state = "CLOSED_ALL_TARGETS"
-                            break
-                elif l <= sl:
-                    sl_hit = True
-                    sl_time = c_time
-                    state = "CLOSED_SL"
-                    pnl = -(entry_price - sl) * tot_qty
-                    break
-                elif h >= t2:
-                    t1_hit = True
-                    t2_hit = True
-                    t1_time = c_time
-                    t2_time = c_time
-                    pnl = (t1 - entry_price) * half_qty + (t2 - entry_price) * half_qty
-                    state = "CLOSED_ALL_TARGETS"
-                    break
-                elif h >= t1:
-                    t1_hit = True
-                    t1_time = c_time
-                    pnl += (t1 - entry_price) * half_qty
-                    state = "HALF_BOOKED"
-
-            elif state == "HALF_BOOKED":
-                if h >= t2:
-                    t2_hit = True
-                    t2_time = c_time
-                    pnl += (t2 - entry_price) * half_qty
-                    state = "CLOSED_ALL_TARGETS"
-                    break
-                elif l <= entry_price:
-                    runner_be_hit = True
-                    runner_be_time = c_time
-                    # Runner stopped at cost, preserving T1 profit
-                    state = "CLOSED_RUNNER_BE"
-                    break
-
-        if state == "OPEN":
-            pnl = (settlement_price - entry_price) * tot_qty
-            outcome = "⏱️ EXPIRED AT 3:30 PM SETTLEMENT"
-            status_icon = "📉 ⏳"
-        elif state == "HALF_BOOKED":
-            runner_pnl = (settlement_price - entry_price) * half_qty
-            pnl += runner_pnl
-            outcome = "🎯 TARGET 1 HIT (+100% 2X) — RUNNER SETTLED"
-            status_icon = "🥇 ✅"
-        elif state == "CLOSED_ALL_TARGETS":
-            outcome = "🚀 TARGET 2 HIT (MULTIBAGGER 4X+)"
-            status_icon = "🌟 🚀"
-        elif state == "CLOSED_RUNNER_BE":
-            outcome = "🎯 TARGET 1 HIT (+100% 2X) — RUNNER TRAILED AT COST"
-            status_icon = "🥇 🛡️"
-        elif state == "CLOSED_SL":
+            if state != "OPEN":
+                if state == "T1" and not t2_hit and h >= t2:   # tracked only: the position was sold at T1
+                    t2_hit, t2_time = True, c_time
+                continue
+            stop_hit = sl is not None and l <= sl
+            if stop_hit and h >= t1:
+                stop_hit = float(cd.get("close", entry_price)) < float(cd.get("open", entry_price))
+                if not stop_hit:
+                    t1_hit, t1_time, state = True, c_time, "T1"
+            elif stop_hit:
+                pass
+            elif h >= t1:
+                t1_hit, t1_time, state = True, c_time, "T1"
+            if stop_hit:
+                sl_hit, sl_time, state = True, c_time, "SL"
+            if state == "T1" and h >= t2:
+                t2_hit, t2_time = True, c_time
+        if state == "SL":
+            pnl = -(entry_price - sl) * tot_qty
             outcome = "🛑 STOP LOSS HIT (-50% RISK CAP)"
             status_icon = "🛑 ⚠️"
+        elif state == "T1":
+            pnl = (t1 - entry_price) * tot_qty
+            outcome = "🎯 TARGET 1 HIT (+100% 2X) — SOLD ALL" + (" (premium later reached 4X)" if t2_hit else "")
+            status_icon = "🥇 ✅"
         else:
-            outcome = "⏱️ EXPIRED AT 3:30 PM SETTLEMENT"
-            status_icon = "📉 ⏳"
+            pnl = (settlement_price - entry_price) * tot_qty
+            outcome = "⏱️ EXPIRED AT 3:30 PM SETTLEMENT" + (" (no stop)" if no_stop else "")
+            status_icon = "📉 ⏳" if pnl <= 0 else "⏳ ✅"
     elif not have_quote:
         outcome = "NO PRICE DATA"
         status_icon = "❔"
     else:
-        # Fallback simulation if no candle data available
-        if peak_high >= t2:
-            t1_hit = True
-            t2_hit = True
-            outcome = "🚀 TARGET 2 HIT (MULTIBAGGER 4X+)"
-            status_icon = "🌟 🚀"
-            pnl = (t1 - entry_price) * half_qty + (t2 - entry_price) * half_qty
-        elif peak_high >= t1:
-            t1_hit = True
-            outcome = "🎯 TARGET 1 HIT (+100% 2X)"
-            status_icon = "🥇 ✅"
-            pnl = (t1 - entry_price) * half_qty
-        elif min_low <= sl:
+        # Day high/low only: the order of events is unknown, so the stop wins a tie with the target.
+        if sl is not None and min_low <= sl:
             sl_hit = True
             outcome = "🛑 STOP LOSS HIT (-50% RISK CAP)"
             status_icon = "🛑 ⚠️"
             pnl = -(entry_price - sl) * tot_qty
+        elif peak_high >= t1:
+            t1_hit = True
+            t2_hit = peak_high >= t2
+            outcome = "🎯 TARGET 1 HIT (+100% 2X) — SOLD ALL"
+            status_icon = "🥇 ✅"
+            pnl = (t1 - entry_price) * tot_qty
         else:
-            outcome = "⏱️ EXPIRED AT 3:30 PM SETTLEMENT"
+            outcome = "⏱️ EXPIRED AT 3:30 PM SETTLEMENT" + (" (no stop)" if no_stop else "")
             status_icon = "📉 ⏳"
             pnl = (settlement_price - entry_price) * tot_qty
 
@@ -413,6 +356,7 @@ def evaluate_candidate_performance(
         "settlement_price": settlement_price,
         "t1_hit": t1_hit,
         "t2_hit": t2_hit,
+        "no_stop": no_stop,
         "sl_hit": sl_hit,
         "runner_be_hit": runner_be_hit,
         "t1_time": t1_time,

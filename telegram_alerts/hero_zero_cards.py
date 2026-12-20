@@ -27,17 +27,20 @@ def render_scan(index: str, candidates: List[Dict[str, Any]], time_label: str,
     cards = []
     for i, c in enumerate(candidates, 1):
         opt = str(c.get("option_type", "CE")).upper()
-        entry, sl = float(c.get("ltp", 0)), float(c.get("sl", 0))
+        no_stop = c.get("no_stop") is True or c.get("sl") is None
+        entry, sl = float(c.get("ltp", 0)), (None if no_stop else float(c.get("sl", 0)))
         sizing = [("Size", f"{c.get('recommended_qty', 1)} × {c.get('lot_size', 0)} = {c.get('total_shares', 0)}"),
                   ("Capital", ui.rupees(float(c.get("capital_needed", 0)), 0)
                    + (f" / {ui.rupees(budget, 0)}" if budget else "")),
-                  ("Loss at stop", ui.rupees(float(c.get("max_risk", 0)), 0))]
+                  ("Max loss (premium)" if no_stop else "Loss at stop", ui.rupees(float(c.get("max_risk", 0)), 0))]
         facts = [c.get("option_symbol", ""), f"score {c.get('score', '—')}",
                  f"spot {ui.rupees(float(c.get('spot_price', 0)), 0)}",
                  f"OI {_num(c.get('oi'))}", f"vol {_num(c.get('volume'))}"]
         extra = []
         if c.get("sentiment_catalyst"):
             extra.append(ui.line("Why", ui.esc(c["sentiment_catalyst"])))
+        if no_stop:
+            extra.append(ui.note("No stop: sell the whole position at Target 1 (2×) or hold to the expiry settlement."))
         if c.get("is_tradable") is False:
             extra.append(ui.banner("not tradable"))
         cards.append(ui.option_card(f"{i} · {index} {int(float(c.get('strike', 0)))} {opt}",
@@ -50,10 +53,12 @@ def render_scan(index: str, candidates: List[Dict[str, Any]], time_label: str,
 
 
 def render_gtt_placed(index: str, gtt_id, symbol: str, trigger: float, limit: float, qty: int, lots,
-                      loss_at_stop: Optional[float] = None) -> str:
+                      loss_at_stop: Optional[float] = None, no_stop: bool = False) -> str:
     rows = [("GTT id", str(gtt_id)), ("Buy above", ui.rupees(trigger)), ("Limit", ui.rupees(limit)),
             ("Quantity", f"{qty} ({lots} lots)"), ("Order value", ui.rupees(qty * limit, 0))]
-    if loss_at_stop is not None:
+    if no_stop:
+        rows.append(("Max loss (premium)", ui.rupees(qty * limit, 0)))
+    elif loss_at_stop is not None:
         rows.append(("Loss at stop", ui.rupees(loss_at_stop, 0)))
     return ui.join(ui.header("✅", f"{index} GTT placed on Zerodha", ui.short_contract(symbol)),
                    ui.RULE, ui.kv(rows),

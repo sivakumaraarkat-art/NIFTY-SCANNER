@@ -21,6 +21,13 @@ def _env_float(name: str, default: float) -> float:
         return default
 
 
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
 def _env_time(name: str, default: str) -> time_type:
     raw = os.getenv(name, default)
     try:
@@ -150,14 +157,35 @@ def days_to_expiry(expiry: date, now: Optional[datetime] = None) -> float:
 # 5. INTRADAY ENTRY RULES
 # ──────────────────────────────────────────────────────────────
 INTRADAY_ENTRY_CUTOFF = _env_time("INTRADAY_ENTRY_CUTOFF", "13:00")
+# 1-year backtest 20-Dec-2026 (218 F&O stocks, Dec-2025..Dec-2026, modelled premiums; tuned on
+# Dec-Jul, checked on Aug-Dec): skipping the 09:50 scan lifted held-out net Rs76k -> Rs181k.
+INTRADAY_ENTRY_START = _env_time("INTRADAY_ENTRY_START", "10:00")
+# Same test: exiting the whole position at T2 instead of T1 lifted held-out net Rs103k -> Rs181k
+# and full-year net Rs187k -> Rs531k. "T1" restores the old exit.
+INTRADAY_EXIT_TARGET = (os.getenv("INTRADAY_EXIT_TARGET", "T2") or "T2").strip().upper()
+# Same test: CE movers must trade above the day's VWAP, PE movers below it (held-out Rs110k -> Rs181k).
+INTRADAY_VWAP_CONFIRM = _env_bool("INTRADAY_VWAP_CONFIRM", True)
 # Backtest 19-Dec-2026 (120 re-simulated trades): 90 min / +3% lifted net Rs23.5k -> Rs40.6k;
 # 75 min was similar, 60 and 120 min were worse than no time stop.
 TIME_STOP_MINUTES = int(_env_float("TIME_STOP_MINUTES", 90))
 TIME_STOP_MIN_GAIN_PCT = _env_float("TIME_STOP_MIN_GAIN_PCT", 3.0)
+# Backtest 19-Dec-2026: the 37 trades bought under Rs3.50 (mostly the big-lot Rs1.80 exception)
+# won ~30% and lost Rs58k; Rs3.50-5 won 72%. One floor for every lot size.
+INTRADAY_MIN_PREMIUM = _env_float("INTRADAY_MIN_PREMIUM", 3.50)
 
 
-def intraday_entry_allowed(now_time: time_type, cutoff: time_type = INTRADAY_ENTRY_CUTOFF) -> bool:
-    return now_time < cutoff
+def intraday_entry_allowed(now_time: time_type, cutoff: time_type = INTRADAY_ENTRY_CUTOFF,
+                           start: time_type = INTRADAY_ENTRY_START) -> bool:
+    return start <= now_time < cutoff
+
+
+def vwap_confirms(direction: str, ltp: float, vwap: float, enabled: Optional[bool] = None) -> bool:
+    """BULLISH needs ltp above the session VWAP, BEARISH below. Missing VWAP passes."""
+    if not (INTRADAY_VWAP_CONFIRM if enabled is None else enabled):
+        return True
+    if not vwap or vwap <= 0 or not ltp:
+        return True
+    return ltp > vwap if "BULL" in str(direction).upper() else ltp < vwap
 
 
 def direction_allowed(opt_type: str, regime_str: str) -> bool:
@@ -183,9 +211,25 @@ def time_stop_due(entry_time: datetime, bar_time: datetime, bar_close: float, en
 # ──────────────────────────────────────────────────────────────
 # Backtest 19-Dec-2026: trades that gapped through the stop opened -23% on average, worst -41%.
 BTST_GAP_LOSS_PCT = _env_float("BTST_GAP_LOSS_PCT", 40.0)       # overnight worst case, % of premium
-BTST_RISK_PCT_OF_ACCOUNT = _env_float("BTST_RISK_PCT_OF_ACCOUNT", 1.0)
+# 2% (Rs10k on Rs5L): at 1% the 40% gap sizing skipped 26 of 27 trades in the 20-Dec-2026 backtest.
+BTST_RISK_PCT_OF_ACCOUNT = _env_float("BTST_RISK_PCT_OF_ACCOUNT", 2.0)
 BTST_INDEX_MIN_MOVE_PCT = _env_float("BTST_INDEX_MIN_MOVE_PCT", 0.4)
 RESULTS_AVOID_DAYS = int(_env_float("RESULTS_AVOID_DAYS", 3))
+# 10-year stress test 19-Dec-2026 (41 large caps, modelled premiums, gap sizing, sell at open):
+# stock CE +Rs78.9L net, 59% wins; stock PE -Rs17.0L, 36% wins. Index BTST keeps both sides
+# (it has its own NIFTY trend filter, index_btst_direction).
+BTST_STOCK_PE_ALLOWED = _env_bool("BTST_STOCK_PE_ALLOWED", False)
+# Same test: selling stock BTST at the 09:15 open netted Rs61.9L vs Rs43.0L for stop/target
+# held to 11:00, and beat both 09:30 and 11:00 exits in 9 of 11 years. Index BTST keeps stop/target to 11:00.
+BTST_STOCK_EXIT_AT_OPEN = _env_bool("BTST_STOCK_EXIT_AT_OPEN", True)
+
+
+def btst_side_allowed(opt_type: str, is_index: bool, allow_stock_pe: Optional[bool] = None) -> bool:
+    """Stock BTST is CE only unless BTST_STOCK_PE_ALLOWED; index BTST may be CE or PE."""
+    if is_index:
+        return True
+    allow = BTST_STOCK_PE_ALLOWED if allow_stock_pe is None else allow_stock_pe
+    return str(opt_type).upper() != "PE" or allow
 
 
 def btst_lots(entry: float, lot_size: int, account_size: float, sl_risk: float,
@@ -297,3 +341,21 @@ def redact_secrets(text: Any) -> str:
     import re
 
     return re.sub(r"bot\d{6,}:[A-Za-z0-9_-]{20,}", "bot<REDACTED>", str(text))
+
+
+# ──────────────────────────────────────────────────────────────
+# Hero-Zero (expiry-day NIFTY / SENSEX options)
+# ──────────────────────────────────────────────────────────────
+# 1-year backtest 20-Dec-2026 (docs/backtest_hero_zero_1y_20261220.md): on NIFTY the -50% stop closed
+# 38 of 73 trades and 34 of those still had value at the 15:00-15:30 settlement average. With no stop
+# (sell at 2x or hold to expiry) the year went +Rs14.7k -> +Rs49.6k and the max drawdown -Rs20.8k ->
+# -Rs12.5k, better in both halves and at every IV level tested. SENSEX keeps its stop (no gain there).
+# Without a stop the loss on a trade can be the whole premium paid.
+HERO_ZERO_NO_STOP_INDICES = frozenset(
+    s.strip().upper() for s in os.getenv("HERO_ZERO_NO_STOP_INDICES", "NIFTY").split(",") if s.strip()
+)
+
+
+def hero_zero_uses_stop(index: str) -> bool:
+    """False for indices whose Hero-Zero trades run without a stop (sell at the target or hold to expiry)."""
+    return str(index or "").upper() not in HERO_ZERO_NO_STOP_INDICES

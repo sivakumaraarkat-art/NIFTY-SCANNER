@@ -127,11 +127,12 @@ def render_options_scan(selected, *, is_btst: bool, batch_id=None, n_stock=0, n_
         sub += f" · {batch_id}"
     cards = [render_option_card(i, c, is_btst) for i, c in enumerate(selected, 1)]
     if is_btst:
-        plan = ("Plan: 50% at T1, rest at T2 with stop moved to entry; flat by 11:00 next day. "
-                "A gap below the stop fills at the open, so size is set on a 40% gap.")
+        plan = ("Plan: stock options, sell all at the 09:15 open next day. "
+                "Index options: 50% at T1, rest at T2 with stop moved to entry; flat by 11:00. "
+                "Size is set on a 40% overnight gap.")
     else:
-        plan = ("Plan: exit all at T1 or the stop. Time stop: out at 90 min unless up 3%. "
-                "No new entries after 13:00; flat by 15:25.")
+        plan = ("Plan: exit all at T2 or the stop (T1 is a checkpoint only). Time stop: out at 90 min unless up 3%. "
+                "New entries 10:00-13:00 only; flat by 15:25.")
     return ui.scan_message(ui.header(icon, title, sub), cards, [ui.note(plan), ui.footer("paper signals, not advice")])
 
 

@@ -142,3 +142,76 @@ def test_kite_candles_are_saved_and_reused_after_expiry(tmp_path, monkeypatch):
 
     again = summary.kite_minute_candles(ExpiredKite(), "SENSEX2610683800CE", None, day)
     assert len(again) == 60 and again[0]["date"] == datetime(2026, 1, 6, 14, 0)
+
+
+# ── 4. NIFTY runs without a stop (1-year backtest 20-Dec-2026) ──
+class _GttKite:
+    TRANSACTION_TYPE_SELL, ORDER_TYPE_LIMIT, GTT_TYPE_OCO, GTT_TYPE_SINGLE = "SELL", "LIMIT", "two-leg", "single"
+
+    def __init__(self, positions, gtts=()):
+        self._pos, self._gtts, self.placed = positions, list(gtts), []
+
+    def positions(self):
+        return {"net": self._pos}
+
+    def get_gtts(self):
+        return self._gtts
+
+    def place_gtt(self, **kw):
+        self.placed.append(kw)
+        return {"trigger_id": 1000 + len(self.placed)}
+
+
+def _no_side_effects(monkeypatch, tmp_path):
+    monkeypatch.setattr(sentinel, "STATE_FILE", tmp_path / "state.json")
+    sent = []
+    monkeypatch.setattr(sentinel, "send_telegram", sent.append)
+    return sent
+
+
+def test_nifty_fill_gets_a_target_only_gtt(monkeypatch, tmp_path):
+    sent = _no_side_effects(monkeypatch, tmp_path)
+    kite = _GttKite([{"tradingsymbol": "NIFTY26D2225900PE", "quantity": 130, "product": "NRML", "exchange": "NFO",
+                      "average_price": 30.0, "last_price": 30.5}])
+    sentinel.check_and_attach_oco(kite, hero_zero_only=True)
+    assert len(kite.placed) == 1
+    g = kite.placed[0]
+    assert g["trigger_type"] == "single" and g["trigger_values"] == [60.0]
+    assert g["orders"][0]["transaction_type"] == "SELL" and g["orders"][0]["quantity"] == 130
+    assert "No stop by design" in sent[0]
+
+
+def test_sensex_fill_keeps_its_oco_stop(monkeypatch, tmp_path):
+    _no_side_effects(monkeypatch, tmp_path)
+    kite = _GttKite([{"tradingsymbol": "SENSEX26D2484000PE", "quantity": 80, "product": "NRML", "exchange": "BFO",
+                      "average_price": 12.0, "last_price": 12.1}])
+    sentinel.check_and_attach_oco(kite, hero_zero_only=True)
+    assert kite.placed[0]["trigger_type"] == "two-leg" and kite.placed[0]["trigger_values"] == [6.0, 24.0]
+
+
+def test_existing_nifty_target_gtt_is_not_duplicated(monkeypatch, tmp_path):
+    _no_side_effects(monkeypatch, tmp_path)
+    live_target = {"type": "single", "status": "active", "condition": {"tradingsymbol": "NIFTY26D2225900PE"},
+                   "orders": [{"transaction_type": "SELL", "quantity": 130, "price": 60.0}]}
+    kite = _GttKite([{"tradingsymbol": "NIFTY26D2225900PE", "quantity": 130, "product": "NRML", "exchange": "NFO",
+                      "average_price": 30.0, "last_price": 30.5}], [live_target])
+    sentinel.check_and_attach_oco(kite, hero_zero_only=True)
+    assert kite.placed == []
+
+
+def test_stock_with_a_single_sell_gtt_still_gets_its_oco(monkeypatch, tmp_path):
+    _no_side_effects(monkeypatch, tmp_path)
+    manual = {"type": "single", "status": "active", "condition": {"tradingsymbol": "GALLANTT"},
+              "orders": [{"transaction_type": "SELL", "quantity": 50, "price": 600.0}]}
+    kite = _GttKite([{"tradingsymbol": "GALLANTT", "quantity": 50, "product": "CNC", "exchange": "NSE",
+                      "average_price": 560.0}], [manual])
+    sentinel.check_and_attach_oco(kite)
+    assert kite.placed and kite.placed[0]["trigger_type"] == "two-leg"
+
+
+def test_no_stop_scan_card_says_so():
+    c = {"option_type": "PE", "ltp": 30.0, "sl": None, "no_stop": True, "t1": 60.0, "t2": 120.0, "strike": 25900,
+         "recommended_qty": 2, "lot_size": 65, "total_shares": 130, "capital_needed": 3900, "max_risk": 3900,
+         "option_symbol": "NIFTY26D2225900PE", "spot_price": 25910}
+    text = hero_zero_cards.render_scan("NIFTY", [c], "02:30 PM")
+    assert "Max loss (premium)" in text and "No stop" in text and "none" in text

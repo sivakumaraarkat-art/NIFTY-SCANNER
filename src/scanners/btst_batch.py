@@ -7,6 +7,11 @@ import uuid
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
+try:
+    from src.scanners import strategy_rules as rules
+except ImportError:  # run from src/scanners
+    import strategy_rules as rules  # type: ignore[no-redef]
+
 IST = timezone(timedelta(hours=5, minutes=30))
 INDEX_SYMBOLS = {"NIFTY", "SENSEX", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"}
 
@@ -37,12 +42,16 @@ def contract_id(candidate):
     return f"{exchange}:{symbol}"
 
 
-def select_candidates(stocks, indices):
-    """Keep scanner's 2 CE + 2 PE policy, with one index slot; at most five."""
+def select_candidates(stocks, indices, allow_stock_pe=None):
+    """Up to 4 stock contracts (CE only unless stock PE is allowed: then 2 CE + 2 PE first)
+    plus one index slot; at most five."""
     seen = set()
     unique = []
     for item in stocks + indices:
         key = contract_id(item)
+        is_index = item.get("symbol") in INDEX_SYMBOLS
+        if not rules.btst_side_allowed(item.get("option_type", "CE"), is_index, allow_stock_pe):
+            continue
         if key not in seen:
             unique.append(item)
             seen.add(key)

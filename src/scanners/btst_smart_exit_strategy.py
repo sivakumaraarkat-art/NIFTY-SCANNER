@@ -18,7 +18,14 @@ from __future__ import annotations
 
 import io
 import html
-from btst_batch import load_batch, logs_directory, contract_id, project_root
+from btst_batch import load_batch, logs_directory, contract_id, project_root, rules, INDEX_SYMBOLS
+
+SELL_AT_OPEN_NOTE = "🔔 SELL 100% at the 09:15 open (stock BTST rule: exit at the open, whatever the gap)."
+
+
+def sells_at_open(candidate) -> bool:
+    return rules.BTST_STOCK_EXIT_AT_OPEN and candidate.get("symbol") not in INDEX_SYMBOLS
+
 import json
 import os
 import sys
@@ -372,7 +379,8 @@ def run_automated_exit_monitor(dry_run: bool = False, log_dir=None, scan_date=No
             msg += f"   🚀 <b>Target 1 (+25%):</b> <code>₹{t1:.2f}</code> (Book 50% & Trail)\n"
             msg += f"   🌟 <b>Target 2 (+50%):</b> <code>₹{t2:.2f}</code> (Full Target)\n"
             msg += f"   🛡️ <b>Powerful SL:</b> <code>₹{powerful_sl:.2f}</code> (Max Risk Line)\n"
-            msg += f"   💡 <b>Immediate Action:</b> <i>{exit_plan['recommendation']}</i>\n\n"
+            action = SELL_AT_OPEN_NOTE if sells_at_open(selected) else exit_plan['recommendation']
+            msg += f"   💡 <b>Immediate Action:</b> <i>{action}</i>\n\n"
             msg += f"{DIVIDER}\n\n"
 
     # Include every selected contract once; never substitute unrelated broker holdings.
@@ -440,7 +448,9 @@ def run_automated_exit_monitor(dry_run: bool = False, log_dir=None, scan_date=No
             now_time = now_ist.time()
             is_market_live = time_type(9, 15) <= now_time <= time_type(15, 30)
 
-            if opt_ltp >= t2 or (is_market_live and opt_high >= t2):
+            if sells_at_open(c):
+                action_status = SELL_AT_OPEN_NOTE
+            elif opt_ltp >= t2 or (is_market_live and opt_high >= t2):
                 action_status = f"🎯🎯 <b>TARGET 2 HIT ({t2:.2f})!</b> Full target reached! Lock 100% gains"
             elif opt_ltp >= t1 or (is_market_live and opt_high >= t1):
                 action_status = f"🎯 <b>TARGET 1 HIT ({t1:.2f})!</b> Lock 50% profit &amp; trail SL to Cost"

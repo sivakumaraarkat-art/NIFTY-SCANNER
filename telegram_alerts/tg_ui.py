@@ -120,12 +120,12 @@ def join(*blocks: Optional[str]) -> str:
     return "\n".join(b for b in blocks if b)
 
 
-def levels_table(entry: float, sl: float, t1: float, t2: Optional[float] = None) -> str:
-    """Entry / Stop / Targets with % from entry, the core of every trade card."""
+def levels_table(entry: float, sl: Optional[float], t1: float, t2: Optional[float] = None) -> str:
+    """Entry / Stop / Targets with % from entry, the core of every trade card. sl=None: no stop."""
     def p(x):
         return f"{(x - entry) / entry * 100:+.1f}%" if entry else ""
     rows = [("Entry", f"₹{entry:,.2f}", ""),
-            ("Stop", f"₹{sl:,.2f}", p(sl)),
+            ("Stop", "none", "hold") if sl is None else ("Stop", f"₹{sl:,.2f}", p(sl)),
             ("Target 1", f"₹{t1:,.2f}", p(t1))]
     if t2:
         rows.append(("Target 2", f"₹{t2:,.2f}", p(t2)))
@@ -241,7 +241,7 @@ def trade_line(result: Optional[float], contract: str, status: str, amount: Opti
             f" · <code>{rupees(amount, 0, signed=True)}</code>")
 
 
-def option_card(title: str, dot: str, facts: Sequence[str], entry: float, sl: float, t1: float,
+def option_card(title: str, dot: str, facts: Sequence[str], entry: float, sl: Optional[float], t1: float,
                 t2: Optional[float], sizing: Sequence[tuple], extra: Sequence[str] = ()) -> str:
     """Standard trade card used by every option alert."""
     return join(f"{dot} <b>{esc(title)}</b>",

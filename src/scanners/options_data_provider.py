@@ -1092,13 +1092,13 @@ def resolve_option_candidate(
     if is_btst:
         # Overnight the stop cannot fill until the next open: size on the larger of the stop
         # distance and a realistic gap loss (backtest: gaps through the stop averaged -23%,
-        # worst -41%). If even one lot breaks the 1% budget, the trade is skipped.
+        # worst -41%). If even one lot breaks the BTST budget (BTST_RISK_PCT_OF_ACCOUNT), the trade is skipped.
         recommended_lots = rules.btst_lots(option_ltp, lot_size, account_size, risk_per_share)
         if recommended_lots <= 0:
             gap_loss = option_ltp * rules.BTST_GAP_LOSS_PCT / 100.0 * lot_size
             print(
                 f"⚠️ SKIPPED: {symbol} {tradingsymbol} one lot risks ₹{gap_loss:,.0f} on a "
-                f"{rules.BTST_GAP_LOSS_PCT:g}% overnight gap (> ₹{account_risk_budget:,.0f} budget)."
+                f"{rules.BTST_GAP_LOSS_PCT:g}% overnight gap (> ₹{account_size * rules.BTST_RISK_PCT_OF_ACCOUNT / 100:,.0f} budget)."
             )
             return None
         # Targets from the FINAL stop, so gap protection cannot push reward:risk below 1.5R.

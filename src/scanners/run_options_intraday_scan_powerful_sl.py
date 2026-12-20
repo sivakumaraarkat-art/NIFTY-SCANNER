@@ -267,6 +267,20 @@ def get_latest_news_symbols(log_dir: Path) -> list:
 # ──────────────────────────────────────────────────────────────
 # 3b. LIVE MARKET F&O MOVERS (Gainers for CE & Losers for PE)
 # ──────────────────────────────────────────────────────────────
+def session_vwap_from_candles(kite, token) -> float:
+    """Today's VWAP from 1-minute candles (typical price x volume). 0.0 when unavailable."""
+    if kite is None or not token:
+        return 0.0
+    try:
+        today = datetime.now().date()
+        rows = kite.historical_data(token, datetime.combine(today, time_type(9, 15)), datetime.now(), "minute")
+        num = sum((float(r["high"]) + float(r["low"]) + float(r["close"])) / 3 * float(r.get("volume", 0)) for r in rows)
+        den = sum(float(r.get("volume", 0)) for r in rows)
+        return num / den if den > 0 else 0.0
+    except Exception:
+        return 0.0  # non-blocking: missing VWAP never blocks a trade
+
+
 def get_live_market_movers(kite, nfo_instruments, top_n=8) -> list:
     """Scan live F&O universe (all 200+ exchange stocks) for top gainers (CE) and top losers (PE)."""
     if kite is None:
@@ -303,11 +317,21 @@ def get_live_market_movers(kite, nfo_instruments, top_n=8) -> list:
                 continue
 
             vol_boost = 5 if vol >= 500000 else (2 if vol >= 250000 else 0)
+            vwap = float(q.get("average_price") or 0.0)   # Kite's session VWAP
+            # Only movers that can reach the score floor need a VWAP; if the quote has none,
+            # compute it from today's minute candles (as the backtest did).
+            if (rules.INTRADAY_VWAP_CONFIRM and vwap <= 0 and abs(pct) >= 0.3
+                    and 70 + abs(pct) * 5 + vol_boost >= 80):
+                vwap = session_vwap_from_candles(kite, q.get("instrument_token"))
 
             if pct >= 0.3 and range_pos >= 60:
+                if not rules.vwap_confirms("BULLISH", ltp, vwap):
+                    continue
                 tag = "BULLISH 🚀 (Top Gainer + High Volume Surge)" if vol >= 500000 else "BULLISH 🚀 (Technical Breakout)"
                 bullish.append((name, tag, int(min(96, 70 + pct * 5 + vol_boost))))
             elif pct <= -0.3 and range_pos <= 40:
+                if not rules.vwap_confirms("BEARISH", ltp, vwap):
+                    continue
                 tag = "BEARISH ⚠️ (Top Breakdown + Heavy Sell Volume)" if vol >= 500000 else "BEARISH ⚠️ (Technical Breakdown)"
                 bearish.append((name, tag, int(min(96, 70 + abs(pct) * 5 + vol_boost))))
 
@@ -782,8 +806,8 @@ def print_powerful_sl_results(
     print("""
 1. ✅ BUY at LTP (Entry Price)
 2. ✅ SET SL at Disciplined 4-Layer SL (Tight 7-10% noise ceiling, NOT old 20% method!)
-3. ✅ SET T1 at Target 1 (1.25R — book 50%, profit strictly exceeds SL risk!)
-4. ✅ TRAIL T2 to Target 2 (2.00R — keep 50% with SL trailed to Breakeven/Profit)
+3. ✅ T1 is a checkpoint only; EXIT 100% at Target 2 (1-year backtest: T2 exit beat T1)
+4. ✅ Time stop: out at 90 min unless the option is up 3%
 5. ✅ IF price hits 98-99 and bounces: YOU WIN! (Your SL is protected)
 6. ✅ IF price keeps falling to SL: EXIT with disciplined loss
 7. ⏱️ 3:25 PM EOD SQUARE-OFF: Position closes at 3:25 PM market price if neither T1 nor SL reached
@@ -940,8 +964,9 @@ def main():
         # Entry cutoff: backtest 19-Dec-2026 (559 trades) - entries from 13:00 lost money
         # (Dec: 0/8 wins); cutting them lifted net from Rs70k to Rs130k and halved drawdown.
         if not rules.intraday_entry_allowed(now_time):
-            print(f"\n⏹️ [ENTRY CUTOFF] No new intraday entries at or after "
-                  f"{rules.INTRADAY_ENTRY_CUTOFF.strftime('%H:%M')} IST. Open trades are still monitored.\n")
+            print(f"\n⏹️ [ENTRY WINDOW] New intraday entries only from "
+                  f"{rules.INTRADAY_ENTRY_START.strftime('%H:%M')} to before {rules.INTRADAY_ENTRY_CUTOFF.strftime('%H:%M')} IST "
+                  f"(1-year backtest: the 09:50 opening scan lost money). Open trades are still monitored.\n")
             save_execution_log(args, [])
             return
 
