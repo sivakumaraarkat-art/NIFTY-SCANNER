@@ -185,3 +185,41 @@ def test_wrapper_strips_symbol_and_wrapper_only_flags_from_child_args():
         "--min-prem", "8.0", "--max-prem", "15.0", "--lots", "4",
         "--capital", "1500.0", "--no-gtt",
     ]
+
+
+# ── SENSEX near-the-money quote log (IV calibration for the Hero-Zero backtest) ──
+def test_atm_quote_log_keeps_only_strikes_near_the_money():
+    today = date.today()
+    strikes = [84_000.0 + 100 * i for i in range(-10, 11)]          # 83,000 .. 85,000
+    opts = _options("SENSEX", today, [(f"SENSEX26DEC{int(k)}{t}", k, t, 20) for k in strikes for t in ("CE", "PE")])
+    kite = MockKite(ltp=55.0)
+    rows = []
+    with patch.object(sensex, "get_nfo_instruments", return_value=opts):
+        sensex.resolve_sensex_hero_zero_candidates(kite, include_fallback_status=True, atm_quote_log=rows)
+    got = sorted({r["strike"] for r in rows})
+    assert got == [84_000.0 + 100 * i for i in range(0, 11)]        # spot 84,500: 84,000 .. 85,000
+    assert len(rows) == 22 and {r["option_type"] for r in rows} == {"CE", "PE"}
+    r = rows[0]
+    assert r["ltp"] == 55.0 and r["bid"] == 54.9 and r["ask"] == 55.1 and r["spot_at_quote"] == 84_500.0
+
+
+def test_resolver_without_a_quote_log_is_unchanged():
+    today = date.today()
+    opts = _options("SENSEX", today, [("SENSEX26DEC84700CE", 84_700.0, "CE", 20)])
+    with patch.object(sensex, "get_nfo_instruments", return_value=opts):
+        assert sensex.resolve_sensex_hero_zero_candidates(MockKite(ltp=10.0)) != []
+
+
+def test_save_atm_quotes_appends_one_line_per_snapshot(tmp_path):
+    import json
+    from datetime import datetime
+    rows = [{"tradingsymbol": "SENSEX26DEC84500CE", "strike": 84_500.0, "option_type": "CE", "ltp": 60.0,
+             "spot_at_quote": 84_480.0}]
+    when = datetime(2026, 12, 24, 14, 30, 5)
+    p1 = sensex.save_atm_quotes(rows, 84_480.0, 13.9, when, tmp_path)
+    sensex.save_atm_quotes(rows, 84_490.0, None, when.replace(minute=55), tmp_path)
+    assert p1.name == "sensex_atm_quotes_20261224.jsonl"
+    snaps = [json.loads(line) for line in p1.read_text(encoding="utf-8").splitlines()]
+    assert len(snaps) == 2 and snaps[0]["india_vix"] == 13.9 and snaps[0]["minutes_to_close"] == 59.9
+    assert snaps[0]["quotes"][0]["ltp"] == 60.0
+    assert sensex.save_atm_quotes([], 1.0, None, when, tmp_path) is None

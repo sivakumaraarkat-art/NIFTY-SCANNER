@@ -163,6 +163,53 @@ def _compute_sl_price(ltp: float, min_sl_pts: float = 8.0) -> float:
     return max(0.05, sl_half)
 
 
+ATM_QUOTE_STRIKES = 5   # strikes each side of the money, CE and PE
+
+
+def atm_quote_rows(options: List[Dict[str, Any]], quotes: Dict[str, Any], spot: float,
+                   n_each_side: int = ATM_QUOTE_STRIKES) -> List[Dict[str, Any]]:
+    """Quotes for the strikes nearest the money (CE and PE), for calibrating the Hero-Zero backtest.
+
+    Kite keeps no candles for expired weekly options, so these snapshots are the only record of what
+    SENSEX near-the-money premiums really were on expiry afternoons."""
+    strikes = sorted({float(o.get("strike", 0)) for o in options if o.get("strike")})
+    if not strikes or spot <= 0:
+        return []
+    near = sorted(strikes, key=lambda k: abs(k - spot))[: 2 * n_each_side + 1]
+    rows = []
+    for o in options:
+        k = float(o.get("strike", 0))
+        if k not in near:
+            continue
+        q = quotes.get(f"BFO:{o['tradingsymbol']}", {}) or {}
+        depth = q.get("depth", {}) or {}
+        bid = float(depth["buy"][0].get("price", 0.0)) if depth.get("buy") else 0.0
+        ask = float(depth["sell"][0].get("price", 0.0)) if depth.get("sell") else 0.0
+        rows.append({
+            "tradingsymbol": o["tradingsymbol"], "strike": k, "option_type": o.get("instrument_type"),
+            "expiry": str(o.get("expiry")), "ltp": float(q.get("last_price", 0.0) or 0.0),
+            "bid": bid, "ask": ask, "volume": int(q.get("volume", 0) or 0), "oi": int(q.get("oi", 0) or 0),
+            "quote_time": str(q.get("timestamp") or q.get("last_trade_time") or ""),
+            "spot_at_quote": spot,
+        })
+    return sorted(rows, key=lambda r: (r["option_type"], r["strike"]))
+
+
+def save_atm_quotes(rows: List[Dict[str, Any]], spot: float, vix: Optional[float], when: datetime,
+                    log_dir: Path) -> Optional[Path]:
+    """Append one snapshot (one JSON line) to logs/sensex_atm_quotes_YYYYMMDD.jsonl."""
+    if not rows:
+        return None
+    log_dir.mkdir(parents=True, exist_ok=True)
+    path = log_dir / f"sensex_atm_quotes_{when.strftime('%Y%m%d')}.jsonl"
+    close = when.replace(hour=15, minute=30, second=0, microsecond=0)
+    snap = {"time": when.isoformat(timespec="seconds"), "spot": spot, "india_vix": vix,
+            "minutes_to_close": round(max((close - when).total_seconds(), 0) / 60.0, 1), "quotes": rows}
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(snap, default=str) + "\n")
+    return path
+
+
 def resolve_sensex_hero_zero_candidates(
     kite: Optional[Any],
     account_size: float = 500000.0,
@@ -173,8 +220,12 @@ def resolve_sensex_hero_zero_candidates(
     capital_budget: float = 1500.0,
     verbose: bool = False,
     include_fallback_status: bool = False,
+    atm_quote_log: Optional[List[Dict[str, Any]]] = None,
 ) -> Union[List[Dict[str, Any]], tuple[List[Dict[str, Any]], bool]]:
     """Resolve BSE SENSEX Hero-Zero options, returning candidates by default.
+
+    Pass a list as ``atm_quote_log`` to receive the near-the-money quotes seen by this scan
+    (see ``atm_quote_rows``); ``main`` saves them for the backtest IV calibration.
 
     Set ``include_fallback_status`` for the internal ``(candidates, is_fallback)``
     result. Synthetic fallback candidates are marked non-tradable and are not
@@ -253,6 +304,12 @@ def resolve_sensex_hero_zero_candidates(
                     quotes.update(q_res)
             except Exception:
                 pass
+
+        if atm_quote_log is not None:
+            try:
+                atm_quote_log.extend(atm_quote_rows(today_opts, quotes, spot_price))
+            except Exception as exc:  # noqa: BLE001 - logging must never stop the scan
+                print(f"⚠️ ATM quote log skipped: {type(exc).__name__}: {exc}")
 
         qualified_ce: List[Dict[str, Any]] = []
         qualified_pe: List[Dict[str, Any]] = []
@@ -630,6 +687,7 @@ def main() -> None:
     print("==================================================================================")
 
     kite = get_kite_client()
+    atm_rows: List[Dict[str, Any]] = []
     candidates, is_fallback = resolve_sensex_hero_zero_candidates(
         kite,
         single_best=not args.both,
@@ -639,7 +697,17 @@ def main() -> None:
         capital_budget=args.capital,
         verbose=args.verbose,
         include_fallback_status=True,
+        atm_quote_log=atm_rows,
     )
+    if atm_rows:
+        vix = None
+        try:
+            vix = float(kite.quote(["NSE:INDIA VIX"]).get("NSE:INDIA VIX", {}).get("last_price") or 0.0) or None
+        except Exception as exc:  # noqa: BLE001
+            print(f"⚠️ ATM quote log: VIX quote failed ({type(exc).__name__}); saving without VIX.")
+        path = save_atm_quotes(atm_rows, atm_rows[0]["spot_at_quote"], vix, datetime.now(), ROOT / "logs")
+        if path:
+            print(f"📒 Saved {len(atm_rows)} SENSEX near-the-money quotes to {path}")
 
     if not candidates:
         print("⚠️ No qualified Hero-Zero setups found.")
