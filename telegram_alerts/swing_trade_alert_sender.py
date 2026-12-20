@@ -124,8 +124,8 @@ _SETUP_NAMES = {"TECHNICAL SWING WATCH": "Technical setup", "STAGE 2 MOMENTUM BR
 
 
 def _px(v: float) -> str:
-    """₹ price: whole rupees from ₹1,000 up, paise below."""
-    return ui.rupees(v, 0 if abs(v) >= 1000 else 2)
+    """₹ price with paise: entry, stop and targets are order levels, so never rounded."""
+    return ui.rupees(v, 2)
 
 
 def _stars(score) -> str:
@@ -179,16 +179,12 @@ def render_swing_card(i: int, c: dict) -> str:
     bar = risk_reward_bar(entry, sl, t1, t2)
     if bar:
         blocks.append(bar)
-    prices = [f"🛑 <b>{_px(sl)}</b>", f"🔵 <b>{_px(entry)}</b>"]
-    moves = [f"{_pct(sl, entry):+.1f}% stop"]
-    for icon, tgt, when in (("🎯", t1, "1 week"), ("🏁", t2, "10 days")):
+    blocks.append(f"🔵 Entry       <b>{_px(entry)}</b>")
+    blocks.append(f"🛑 Stop loss  <b>{_px(sl)}</b>  <i>{_pct(sl, entry):+.1f}%</i>")
+    for icon, name, tgt, when in (("🎯", "Target 1", t1, "1 week"), ("🏁", "Target 2", t2, "10 days"),
+                                  ("🌙", "Target 3", t3, "1 month")):
         if tgt > entry:
-            prices.append(f"{icon} <b>{_px(tgt)}</b>")
-            moves.append(f"{_pct(tgt, entry):+.1f}% in {when}")
-    blocks.append("  ·  ".join(prices))
-    blocks.append("<i>" + " · ".join(moves) + "</i>")
-    if t3 > entry:
-        blocks.append(f"🌙 1-month stretch {_px(t3)} ({_pct(t3, entry):+.0f}%)")
+            blocks.append(f"{icon} {name}   <b>{_px(tgt)}</b>  <i>{_pct(tgt, entry):+.1f}% · {when}</i>")
     blocks.append(f"💼 <b>{ui.plural(qty, 'share')}</b> · {ui.rupees(float(c.get('capital_required', entry * qty)), 0)}"
                   f" · max loss {ui.rupees((entry - sl) * qty, 0)}")
     reasons = [ui.plain(r) for r in c.get("friendly_reasons", [])[:2] if r]
@@ -269,7 +265,7 @@ def render_exit(t: dict) -> str:
         f"{'🎉' if good else '🛑' if pnl < 0 else '⚪'} <b>{ui.esc(t.get('symbol', ''))}</b>  {ui.esc(title)}",
         f"<b>{ui.rupees(pnl, 0, signed=True)}</b>   <i>{ret:+.2f}% on {ui.rupees(capital, 0)} · {qty} sh</i>",
         "\n".join(x for x in [
-            f"🔵 {_px(entry)}  ➜  {'🎯' if good else '🛑' if pnl < 0 else '⏹'} {_px(exit_p)}",
+            f"🔵 Entry  <b>{_px(entry)}</b>  ➜  {'🎯' if good else '🛑' if pnl < 0 else '⏹'} Exit  <b>{_px(exit_p)}</b>",
             (f"📅 {_day(t.get('entry_date'))} → {_day(t.get('exit_date'))} · {ui.plural(days, 'day')}"
              if t.get("entry_date") and t.get("exit_date") else f"📅 {ui.plural(days, 'day')} held"),
             _hold_bar(days, pnl)] if x),
@@ -299,10 +295,12 @@ def render_partial_exit(part: dict, rest: dict) -> str:
     return ui.join(
         f"🎯 <b>{ui.esc(part.get('symbol', ''))}</b>  TARGET 1 HIT · half booked",
         f"<b>{ui.rupees(pnl, 0, signed=True)}</b>   <i>{float(part.get('return_pct', 0)):+.2f}% · "
-        f"{part.get('quantity', 0)} sh sold at {_px(float(part.get('exit_price', 0)))}</i>",
-        "\n".join([f"🔒 {rest.get('quantity', 0)} sh still held · now risk-free",
+        f"{part.get('quantity', 0)} sh sold</i>",
+        "\n".join([f"🔵 Entry  <b>{_px(entry)}</b>  ➜  🎯 Target 1  <b>{_px(float(part.get('exit_price', 0)))}</b>",
+                    f"🔒 {rest.get('quantity', 0)} sh still held · now risk-free",
                     _progress_bar(entry, float(part.get("exit_price", 0)), t2),
-                    f"🛡 new stop <b>{_px(new_sl)}</b> (entry +0.5%)  ·  🏁 <b>{_px(t2)}</b> ({_pct(t2, entry):+.1f}%)"]),
+                    f"🛑 New stop loss  <b>{_px(new_sl)}</b>  <i>entry +0.5%</i>",
+                    f"🏁 Target 2         <b>{_px(t2)}</b>  <i>{_pct(t2, entry):+.1f}%</i>"]),
         ui.footer())
 
 
