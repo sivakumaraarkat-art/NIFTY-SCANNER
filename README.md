@@ -25,6 +25,10 @@ cd "D:\Sivakumar\GCP\PRACTICE\AUTOMATION\NiftyScanner\STOCK_SWING_V1_updated"
 
 Required packages are already listed in `requirements.txt` and include `pandas`, `numpy`, `kiteconnect`, `openpyxl`, `pyarrow`, and others.
 
+## OmniRoute model inventory
+
+See [omniroute_model_scanner/README.md](omniroute_model_scanner/README.md) for setup and run instructions. The scanner calls OmniRoute's read-only `/v1/models` endpoint and lists models exposed by the current configuration.
+
 ## 2. Main Execution Flow
 
 The main pipeline is launched by:
