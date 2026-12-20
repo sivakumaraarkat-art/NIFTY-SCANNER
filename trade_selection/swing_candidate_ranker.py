@@ -76,8 +76,29 @@ def rank_trade_candidates(candidates: list[dict], settings) -> list[dict]:
         ranked.append(cand)
 
     # Sort primarily by score, secondarily by R:R ratio
-    return sorted(
+    ranked = sorted(
         ranked,
         key=lambda x: (x["score"], x["risk_reward"]),
         reverse=True,
     )
+    return keep_best_per_symbol(ranked)
+
+
+def keep_best_per_symbol(ranked: list[dict]) -> list[dict]:
+    """One trade per stock (20-Dec-2026). Several strategy detectors can match the same stock
+    (e.g. SUNPHARMA as both TREND PULLBACK and TECHNICAL SWING WATCH); before, each became its
+    own alert card and its own tracked trade. The best-ranked setup is kept and the other
+    matching strategies are listed on it as `also_matched`. Input must already be sorted."""
+    best: dict[str, dict] = {}
+    order: list[str] = []
+    for cand in ranked:
+        sym = str(cand.get("symbol", "")).strip().upper()
+        if sym not in best:
+            best[sym] = cand
+            order.append(sym)
+            continue
+        setup = cand.get("setup")
+        also = best[sym].setdefault("also_matched", [])
+        if setup and setup != best[sym].get("setup") and setup not in also:
+            also.append(setup)
+    return [best[s] for s in order]

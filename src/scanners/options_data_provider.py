@@ -893,10 +893,9 @@ def resolve_option_candidate(
         return None
 
     # Quality Shield 2: Smart Option Premium Threshold based on Lot Size & Strategy
-    # For High-Lot Size stocks (1500, 2500, 3000, 4000 shares like SAIL, Tata Steel, RVNL, National Aluminium):
-    # Intraday: Allow ₹1.80 if strong conviction (Score >= 85)
-    # BTST: Higher floor (₹3.50-₹5.00) due to overnight theta risk & morning spreads
-    # For standard lot sizes (< 1500 shares): minimum premium ₹3.50 (intraday), ₹5.00 (BTST, or ₹4.00 near expiry)
+    # Intraday: one floor (rules.INTRADAY_MIN_PREMIUM, ₹3.50) for every lot size; the old ₹1.80
+    # big-lot exception lost money in the 19-Dec-2026 backtest.
+    # BTST: ₹5.00 (₹4.00 near expiry); big lots with score >= 85 ₹3.50 (₹2.50 near expiry)
     if is_btst:
         is_expiry_week = t_days <= 3
         if is_expiry_week:
@@ -904,7 +903,7 @@ def resolve_option_candidate(
         else:
             min_premium = 3.50 if (lot_size >= 1500 and sentiment_score >= 85) else 5.00
     else:
-        min_premium = 1.80 if (lot_size >= 1500 and sentiment_score >= 85) else 3.50
+        min_premium = rules.INTRADAY_MIN_PREMIUM
 
     if not is_index and not is_crude and option_ltp < min_premium:
         print(

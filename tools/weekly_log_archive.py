@@ -28,7 +28,8 @@ Rules:
   Dated files (scan JSON, V16 day logs) stay live for 14 days, then are deleted (already archived).
 - Weekly report spreadsheets in the project folder move into the archive once they are a week old.
 - Each archive is checked with "7z t" before anything is emptied or deleted.
-- Week folders older than 60 days are deleted.
+- Week folders older than 60 days are deleted. V16 trading data goes to archives/v16_trading_data/
+  (<week>_v16_engine.7z) and is never deleted automatically.
 - A short Telegram note is sent: done, or what failed.
 
 Usage:  weekly_log_archive.py [--dry-run] [--base DIR] [--no-telegram]
@@ -49,6 +50,9 @@ from pathlib import Path
 IST = timezone(timedelta(hours=5, minutes=30))
 KEEP_LIVE_DAYS = 14
 RETENTION_DAYS = 60
+# V16 trading data (engine day logs, stage10 output, replay captures) feeds the V16 real-replay
+# backtests, so it is kept with no time limit in its own folder (user's choice, 20-Dec-2026).
+LONG_TERM = {"v16_engine": "v16_trading_data"}
 
 CATEGORIES = [   # (archive name, filename regex), first match wins
     ("v16_engine", r"^cron_v14_9_|^cron_v16|^stage10_output_|^health_check|^nightly_compare|\.jsonl$"),
@@ -167,12 +171,21 @@ def main() -> int:
                    + (" · first run: also holds older files" if first_run else ""), ""]
     for cat in sorted(picked):
         files = picked[cat]
-        arch = week_dir / f"{cat}.7z"
-        if arch.exists():                         # second run in the same week: never overwrite the first
-            arch = week_dir / f"{cat}_rerun_{now:%d%b_%H%M}.7z"
+        if cat in LONG_TERM:
+            ldir = base / "archives" / LONG_TERM[cat]
+            if not args.dry_run:
+                ldir.mkdir(parents=True, exist_ok=True)
+            arch = ldir / f"{label}_{cat}.7z"
+            if arch.exists():
+                arch = ldir / f"{label}_{cat}_rerun_{now:%d%b_%H%M}.7z"
+        else:
+            arch = week_dir / f"{cat}.7z"
+            if arch.exists():                     # second run in the same week: never overwrite the first
+                arch = week_dir / f"{cat}_rerun_{now:%d%b_%H%M}.7z"
         size = sum(p.stat().st_size for p, _ in files)
         print(f"  {cat:<17} {len(files):>4} file(s) {size / 1e6:8.1f} MB -> {arch.name}")
-        index_lines.append(f"== {arch.name} · {DESCRIPTIONS.get(cat, '')}")
+        where = arch.name if arch.parent == week_dir else f"../../{arch.parent.name}/{arch.name} (kept with no time limit)"
+        index_lines.append(f"== {where} · {DESCRIPTIONS.get(cat, '')}")
         for p, kind in files:
             st = p.stat()
             index_lines.append(f"   {p.relative_to(base)}  {st.st_size / 1e3:,.0f} KB  "
@@ -231,9 +244,12 @@ def main() -> int:
         "Weekly log archive (one folder per trading week, Mon-Fri). Kept 60 days.\n"
         "Each week folder: INDEX.txt lists every file; one .7z per log type:\n\n"
         + "\n".join(f"  {k + '.7z':<22} {v}" for k, v in DESCRIPTIONS.items())
+        + "\n\nV16 trading data is NOT here: archives/v16_trading_data/<week>_v16_engine.7z, kept with no time limit."
         + "\n\nOpen:  7z x <file>.7z   (or 7z l <file>.7z to list)\n", encoding="utf-8")
     weeks = sorted(d.name for d in root.glob("20*-W*_*") if d.is_dir())
     total_mb = sum(f.stat().st_size for f in root.rglob("*.7z")) / 1e6
+    v16_dir = base / "archives" / "v16_trading_data"
+    v16_weeks = len(list(v16_dir.glob("*.7z"))) if v16_dir.exists() else 0
     print(f"done: {len(made)} archives, {total_bytes / 1e6:.1f} MB this week; removed {removed_old} old live files; "
           f"purged {len(purged)} week(s); {len(weeks)} week(s) kept, {total_mb:.0f} MB total")
     if not args.no_telegram:
@@ -244,6 +260,7 @@ def main() -> int:
             send_telegram(base, f"🗄️ <b>WEEKLY LOG ARCHIVE</b>\n📅 {label}\n" + "━" * 18 + "\n"
                           f"▫️ Archives  <b>{len(made)}</b>  ({total_bytes / 1e6:.1f} MB)\n"
                           f"▫️ Kept  <b>{len(weeks)} week(s)</b> · {total_mb:.0f} MB · 60-day limit\n"
+                          + f"▫️ V16 data  <b>{v16_weeks} week(s)</b> · no time limit\n"
                           + (f"▫️ Purged  <b>{', '.join(purged)}</b>\n" if purged else "")
                           + f"<i>~/NiftyScanner/archives/weekly_logs/{label}/</i>")
     return 1 if failures else 0

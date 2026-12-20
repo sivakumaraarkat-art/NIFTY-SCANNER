@@ -125,6 +125,8 @@ def render_swing_card(i: int, c: dict) -> str:
     seg = c.get("cap_segment", "COMMODITY" if is_crude else "")
     qty = int(c.get("quantity", 1) or 1)
     facts = [ui.plain(c.get("setup", "")), ui.plain(seg).lower() + " cap" if seg and seg not in ("UNKNOWN", "COMMODITY") else ""]
+    if c.get("also_matched"):
+        facts.append("also " + " + ".join(ui.plain(x).lower() for x in c["also_matched"]))
     blocks = [f"{ui.keycap(i)} <b>{ui.esc(c['symbol'])}</b>  {'🛢️' if is_crude else '🟢'} BUY",
               ui.score_bar(c.get("score")),
               ui.note(" · ".join(f for f in facts if f)),

@@ -37,6 +37,8 @@ from src.scanners.run_btst_options_scan_powerful_sl import (
 )
 from src.scanners.btst_batch import now_ist
 from src.scanners.intraday_trade_monitor import observe_trades, load_signals, SQUARE_OFF_TIME
+from src.scanners.intraday_trade_monitor import IST as IST_ZONE, LOG_DIR as SIGNAL_LOG_DIR
+from src.scanners import strategy_rules as rules
 from src.scanners.daily_4pm_intraday_summary import reconcile_final_eod_trades
 
 IST = datetime.now().astimezone().tzinfo
@@ -173,226 +175,162 @@ def get_option_historical_5min(
 # HISTORICAL SIMULATION ENGINE
 # ──────────────────────────────────────────────────────────────
 
-def simulate_intraday_day(kite, instruments, date: datetime, news_symbols: List, movers: List,
-                          min_score: int = 90, max_daily_trades: int = 10) -> List[Dict]:
-    """Simulate intraday scanner for a specific historical date using historical data.
-    For historical backtesting, test BOTH BULLISH and BEARISH for each symbol.
-    """
-    print(f"  📅 Simulating Intraday for {date.strftime('%d-%b-%Y')}...")
+class _RetryKite:
+    """Kite client whose historical_data / instruments calls go through the rate-limit retry."""
 
-    trades = []
-    candidates_input = []
-    for sym, sent, score, meta in news_symbols:
-        if score >= min_score:
-            # Test both directions for historical validation
-            candidates_input.append((sym, "BULLISH", score, meta))
-            candidates_input.append((sym, "BEARISH", score, meta))
-    for sym, sent, score in movers:
-        if score >= min_score:
-            if not any(c[0] == sym and c[1] == "BULLISH" for c in candidates_input):
-                candidates_input.append((sym, "BULLISH", score, {"source": "mover"}))
-            if not any(c[0] == sym and c[1] == "BEARISH" for c in candidates_input):
-                candidates_input.append((sym, "BEARISH", score, {"source": "mover"}))
+    def __init__(self, kite):
+        self._kite = kite
 
-    if not candidates_input:
-        return []
+    def historical_data(self, *args, **kwargs):
+        return _kite_call_with_retry(self._kite.historical_data, *args, **kwargs)
 
-    date_start = datetime.combine(date.date(), time(9, 15))
-    date_end = datetime.combine(date.date(), time(15, 30))
+    def instruments(self, *args, **kwargs):
+        return _kite_call_with_retry(self._kite.instruments, *args, **kwargs)
 
-    for sym, sent, score, meta in candidates_input:
+    def __getattr__(self, name):
+        return getattr(self._kite, name)
+
+
+def _intraday_scores(day_str: str) -> Dict[str, float]:
+    scores: Dict[str, float] = {}
+    for path in sorted(SIGNAL_LOG_DIR.glob(f"intraday_scan_powerful_sl_{day_str}_*.json")):
         try:
-            spot_df = get_spot_historical_5min(kite, sym, date_start, date_end)
-            if spot_df.empty:
-                continue
-            spot_open = spot_df.iloc[0]['open']
-
-            opt_type = "CE" if "BULLISH" in sent.upper() else "PE"
-
-            today = date.date()
-            sym_upper = sym.upper().replace(" 50", "").replace(" BANK", "").replace("MID SELECT", "").replace(" ", "")
-            sym_opts = [
-                i for i in instruments
-                if i.get("name", "").upper() == sym_upper and
-                i.get("instrument_type") == opt_type and
-                i.get("expiry") and i["expiry"] >= today
-            ]
-            if not sym_opts:
-                continue
-
-            expiries = sorted(set(i["expiry"] for i in sym_opts))
-            nearest_exp = expiries[0]
-            exp_opts = [i for i in sym_opts if i["expiry"] == nearest_exp]
-            strikes = sorted(set(i["strike"] for i in exp_opts))
-            if not strikes:
-                continue
-
-            atm_strike = min(strikes, key=lambda s: abs(s - spot_open))
-            contract = next((i for i in exp_opts if i["strike"] == atm_strike), None)
-            if not contract:
-                continue
-
-            tradingsymbol = contract["tradingsymbol"]
-            lot_size = contract["lot_size"]
-            exchange = "BFO" if "SENSEX" in sym else "NFO"
-
-            date_start_dt = datetime.combine(date.date(), time(9, 15))
-            date_end_dt = datetime.combine(date.date(), time(15, 30))
-            opt_df = get_option_historical_5min(
-                kite, tradingsymbol, exchange, date_start_dt, date_end_dt,
-                instrument_token=contract.get("instrument_token"),
-            )
-
-            if opt_df.empty:
-                continue
-
-            entry_price = opt_df.iloc[0]['open']
-
-            # Calculate SL/T1/T2 using powerful SL engine
-            # For historical simulation, we'll use simplified calculation
-            sl_price = round(entry_price * 0.90, 2)
-            t1 = round(entry_price * 1.15, 2)
-            t2 = round(entry_price * 1.25, 2)
-            lot_size = contract["lot_size"]
-
-            trade = simulate_single_trade_historical(
-                opt_df, entry_price, sl_price, t1, t2,
-                sym, tradingsymbol, opt_type, date,
-                1, lot_size, score, sent, meta
-            )
-            if trade:
-                trades.append(trade)
-
-        except Exception as e:
-            print(f"    ⚠️ Error simulating {sym}: {e}")
+            for c in json.loads(path.read_text(encoding="utf-8")).get("candidates", []) or []:
+                scores.setdefault(str(c.get("option_symbol")), float(c.get("score", 0) or 0))
+        except (OSError, ValueError):
             continue
+    return scores
 
-    return trades[:max_daily_trades]
+
+def _hhmm(value) -> Optional[str]:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(str(value)).strftime("%H:%M")
+    except ValueError:
+        return str(value)[11:16]
 
 
-def simulate_btst_day(kite, instruments, date: datetime, news_symbols: List, movers: List,
-                      min_score: int = 86, include_nifty: bool = True) -> List[Dict]:
-    """Simulate BTST scanner for a specific historical date.
-    For historical backtesting, test BOTH BULLISH and BEARISH for each symbol
-    to validate both CE and PE trade generation.
+def simulate_intraday_day(kite, date: datetime) -> List[Dict]:
+    """Grade the intraday alerts actually sent on `date` (20-Dec-2026 rewrite).
+
+    Signals come from that day's scan logs (the same loader and 10-a-day cap as the live
+    monitor) and are graded by the live monitor's observe_trades on Kite minute candles:
+    T2 or stop, 90-minute time stop, 15:25 square-off. P&L is after charges.
+    Before this rewrite every stock on Saturday's news list was traded both as CE and PE on
+    every day of the week, which double-counted (e.g. SUNPHARMA 20 trades in a week).
     """
-    print(f"  🌙 Simulating BTST for {date.strftime('%d-%b-%Y')}...")
-
-    trades = []
-    candidates_input = []
-    for sym, sent, score, meta in news_symbols:
-        if score >= min_score:
-            # Test both directions for historical validation
-            candidates_input.append((sym, "BULLISH", score, meta))
-            candidates_input.append((sym, "BEARISH", score, meta))
-    for sym, sent, score in movers:
-        if score >= min_score:
-            if not any(c[0] == sym and c[1] == "BULLISH" for c in candidates_input):
-                candidates_input.append((sym, "BULLISH", score, {"source": "mover"}))
-            if not any(c[0] == sym and c[1] == "BEARISH" for c in candidates_input):
-                candidates_input.append((sym, "BEARISH", score, {"source": "mover"}))
-
-    # Add NIFTY/BANKNIFTY if enabled - test both directions
-    if include_nifty:
-        for idx in ["NIFTY", "BANKNIFTY"]:
-            idx_score = 85
-            for item in news_symbols + movers:
-                if isinstance(item, tuple) and len(item) >= 2:
-                    if item[0].upper() == idx:
-                        if len(item) >= 3:
-                            idx_score = int(item[2])
-                        break
-            # Test both BULLISH and BEARISH for indices
-            candidates_input.append((idx, "BULLISH", idx_score, {"source": "index"}))
-            candidates_input.append((idx, "BEARISH", idx_score, {"source": "index"}))
-
-    if not candidates_input:
+    day = date.strftime("%Y%m%d")
+    print(f"  📅 Intraday alerts sent on {date.strftime('%d-%b-%Y')}...")
+    signals = load_signals(day)
+    if not signals:
         return []
-
-    date_start = datetime.combine(date.date(), time(9, 15))
-    date_end = datetime.combine(date.date(), time(15, 30))
-
-    for sym, sent, score, meta in candidates_input:
-        try:
-            if sym in ["NIFTY", "BANKNIFTY", "SENSEX"]:
-                # For indices, we'll fetch spot data using the index symbol
-                if sym == "NIFTY":
-                    spot_key = "NSE:NIFTY 50"
-                elif sym == "BANKNIFTY":
-                    spot_key = "NSE:NIFTY BANK"
-                elif sym == "SENSEX":
-                    spot_key = "BSE:SENSEX"
-
-                spot_df = get_spot_historical_5min(kite, sym, date_start, date_end)
-                if spot_df.empty:
-                    continue
-                spot_open = spot_df.iloc[0]['open']
-            else:
-                spot_df = get_spot_historical_5min(kite, sym, date_start, date_end)
-                if spot_df.empty:
-                    continue
-                spot_open = spot_df.iloc[0]['open']
-
-            opt_type = "CE" if "BULLISH" in sent.upper() else "PE"
-
-            today = date.date()
-            sym_upper = sym.upper().replace(" 50", "").replace(" BANK", "").replace("MID SELECT", "").replace(" ", "")
-            sym_opts = [
-                i for i in instruments
-                if i.get("name", "").upper() == sym_upper
-                and i.get("instrument_type") == opt_type
-                and i.get("expiry") and i["expiry"] >= today
-            ]
-
-            if not sym_opts:
-                continue
-
-            expiries = sorted(set(i["expiry"] for i in sym_opts))
-            nearest_exp = expiries[0]
-            exp_opts = [i for i in sym_opts if i["expiry"] == nearest_exp]
-            strikes = sorted(set(i["strike"] for i in exp_opts))
-            if not strikes:
-                continue
-
-            atm_strike = min(strikes, key=lambda s: abs(s - spot_open))
-            contract = next((i for i in exp_opts if i["strike"] == atm_strike), None)
-            if not contract:
-                continue
-
-            tradingsymbol = contract["tradingsymbol"]
-            lot_size = contract["lot_size"]
-            exchange = "BFO" if "SENSEX" in sym else "NFO"
-
-            date_start_dt = datetime.combine(date.date(), time(9, 15))
-            date_end_dt = datetime.combine(date.date(), time(15, 30))
-            opt_df = get_option_historical_5min(
-                kite, tradingsymbol, exchange, date_start_dt, date_end_dt,
-                instrument_token=contract.get("instrument_token"),
-            )
-
-            if opt_df.empty:
-                continue
-
-            entry_price = opt_df.iloc[0]['open']
-
-            # BTST: wider SL, larger targets
-            sl_price = round(entry_price * 0.85, 2)
-            t1 = round(entry_price * 1.25, 2)
-            t2 = round(entry_price * 1.50, 2)
-            lot_size = contract["lot_size"]
-
-            trade = simulate_single_trade_historical(
-                opt_df, entry_price, sl_price, t1, t2,
-                sym, tradingsymbol, opt_type, date,
-                1, lot_size, score, sent, meta
-            )
-            if trade:
-                trades.append(trade)
-
-        except Exception as e:
-            print(f"    ⚠️ Error simulating BTST {sym}: {e}")
+    state: Dict[str, Any] = {"trades": {}}
+    end = datetime.combine(date.date(), time(15, 31)).replace(tzinfo=IST_ZONE)
+    observe_trades(state, signals, _RetryKite(kite), end)
+    scores = _intraday_scores(day)
+    trades = []
+    for opt_sym, t in state["trades"].items():
+        if t.get("status") != "CLOSED":
+            FETCH_FAILURES.append(f"{opt_sym} {date:%d-%b}: no minute data")
+            print(f"    ⚠️ {opt_sym}: no minute data, not graded")
             continue
+        qty = int(t.get("lots", 1) or 1) * int(t.get("lot_size", 1) or 1)
+        entry = float(t["entry_price"])
+        trades.append({
+            "symbol": t["symbol"], "tradingsymbol": opt_sym, "option_type": t.get("option_type"),
+            "strategy": "INTRADAY", "trade_date": date.strftime("%Y-%m-%d"),
+            "entry_price": round(entry, 2), "exit_price": round(float(t["close_price"]), 2),
+            "exit_reason": t.get("close_reason"), "entry_time": _hhmm(t.get("signal_time")),
+            "exit_time": _hhmm(t.get("close_time")),
+            "gross_pnl": round(float(t.get("pnl", 0)), 2), "charges": round(float(t.get("charges", 0)), 2),
+            "pnl": round(float(t.get("net_pnl", t.get("pnl", 0))), 2), "pnl_pct": round(float(t.get("pnl_pct", 0)), 2),
+            "max_risk": round((entry - float(t.get("stop_loss") or 0)) * qty, 2) if t.get("stop_loss") else None,
+            "score": scores.get(opt_sym, 0), "capital_needed": round(float(t.get("capital") or entry * qty), 2),
+        })
+    return trades
 
+
+def grade_btst_candidate(c: Dict, bars: List[Dict], scan_day) -> Optional[Dict]:
+    """Same rules as the 11:45 BTST report, on the next session's minute candles:
+    stocks are sold at the 09:15 open; indices take a gap through the stop at the open, then
+    stop / T2 / T1 by 11:00 (stop first when unclear), else exit at the 11:00 price."""
+    def stamp(bar):
+        d = bar["date"] if isinstance(bar["date"], datetime) else datetime.fromisoformat(str(bar["date"]))
+        return d.replace(tzinfo=None)
+    later = [b for b in bars if stamp(b).date() > scan_day]
+    if not later:
+        return None
+    nxt = stamp(later[0]).date()
+    day_bars = [b for b in later if stamp(b).date() == nxt]
+    entry = float(c.get("entry_price", c.get("ltp")))
+    sl = float(c.get("powerful_sl", c.get("sl", entry * 0.85)))
+    t1 = float(c.get("t1", entry * 1.25))
+    t2 = float(c.get("t2", entry * 1.50))
+    open_px = float(day_bars[0]["open"])
+    is_index = str(c.get("symbol", "")).upper() in INDEX_SYMBOLS
+    if rules.BTST_STOCK_EXIT_AT_OPEN and not is_index:
+        return {"exit_price": open_px, "exit_reason": "SOLD_AT_OPEN", "exit_time": stamp(day_bars[0]), "exit_day": nxt}
+    if open_px <= sl:
+        return {"exit_price": open_px, "exit_reason": "GAP_THROUGH_SL", "exit_time": stamp(day_bars[0]), "exit_day": nxt}
+    window = [b for b in day_bars if stamp(b).time() < time(11, 0)] or day_bars[:1]
+    for b in window:
+        if float(b["low"]) <= sl:
+            return {"exit_price": sl, "exit_reason": "SL_HIT", "exit_time": stamp(b), "exit_day": nxt}
+        if float(b["high"]) >= t2:
+            return {"exit_price": t2, "exit_reason": "T2_HIT", "exit_time": stamp(b), "exit_day": nxt}
+    if max(float(b["high"]) for b in window) >= t1:
+        hit = next(b for b in window if float(b["high"]) >= t1)
+        return {"exit_price": t1, "exit_reason": "T1_HIT", "exit_time": stamp(hit), "exit_day": nxt}
+    last = window[-1]
+    return {"exit_price": float(last["close"]), "exit_reason": "FLAT_1100", "exit_time": stamp(last), "exit_day": nxt}
+
+
+def simulate_btst_day(kite, instruments, date: datetime) -> List[Dict]:
+    """Grade the BTST batch actually sent on `date` (logs/btst_alert_batch_YYYYMMDD.json) on the
+    next session's real option minute candles, with the live exit rules (20-Dec-2026 rewrite;
+    before, BTST was bought and sold on the same day, in both directions)."""
+    path = SIGNAL_LOG_DIR / f"btst_alert_batch_{date.strftime('%Y%m%d')}.json"
+    print(f"  🌙 BTST batch sent on {date.strftime('%d-%b-%Y')}...")
+    if not path.exists():
+        return []
+    try:
+        batch = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    tokens = {i.get("tradingsymbol"): i.get("instrument_token") for i in instruments}
+    trades = []
+    for c in batch.get("selected_candidates", []) or []:
+        opt_sym = str(c.get("option_symbol"))
+        token = c.get("instrument_token") or tokens.get(opt_sym)
+        if not token:
+            FETCH_FAILURES.append(f"{opt_sym} {date:%d-%b}: contract not found (expired?)")
+            continue
+        try:
+            bars = _kite_call_with_retry(kite.historical_data, token, date + timedelta(days=1),
+                                         date + timedelta(days=6, hours=16), "minute")
+        except Exception as exc:                                  # noqa: BLE001
+            FETCH_FAILURES.append(f"{opt_sym} {date:%d-%b}: {str(exc)[:60]}")
+            continue
+        res = grade_btst_candidate(c, bars or [], date.date())
+        if res is None:
+            FETCH_FAILURES.append(f"{opt_sym} {date:%d-%b}: next session not traded yet")
+            continue
+        entry = float(c.get("entry_price", c.get("ltp")))
+        qty = int(c.get("recommended_qty", 1) or 1) * int(c.get("lot_size", 1) or 1)
+        gross = (res["exit_price"] - entry) * qty
+        charges = rules.option_round_trip_charges(entry, res["exit_price"], qty, rules.exchange_for_symbol(opt_sym))
+        trades.append({
+            "symbol": c.get("symbol"), "tradingsymbol": opt_sym, "option_type": c.get("option_type"),
+            "strategy": "BTST", "trade_date": date.strftime("%Y-%m-%d"),
+            "entry_price": round(entry, 2), "exit_price": round(res["exit_price"], 2),
+            "exit_reason": res["exit_reason"], "entry_time": "15:00",
+            "exit_time": f"{res['exit_day']:%d-%b} {res['exit_time']:%H:%M}",
+            "gross_pnl": round(gross, 2), "charges": round(charges, 2), "pnl": round(gross - charges, 2),
+            "pnl_pct": round((res["exit_price"] - entry) / entry * 100, 2) if entry else 0.0,
+            "max_risk": round((entry - float(c.get("powerful_sl", c.get("sl", 0)) or 0)) * qty, 2),
+            "score": float(c.get("score", 0) or 0), "capital_needed": round(entry * qty, 2),
+        })
     return trades
 
 
@@ -574,7 +512,7 @@ def generate_telegram_report(period_start: datetime, period_end: datetime,
         (ui.THIN + "\n<b>Weak symbols</b>\n" + "\n".join(flags)) if flags else "",
         ui.note(f"⚠️ {len(FETCH_FAILURES)} price downloads failed after retries: some trades may be missing.")
         if FETCH_FAILURES else "",
-        ui.footer("backtest, before slippage"))
+        ui.footer("alerts actually sent · live exit rules · after charges, before slippage"))
 
 
 def generate_excel_report(period_start: datetime, period_end: datetime,
@@ -691,10 +629,7 @@ def run_weekend_backtest(days_back: int = 5, test_thresholds_flag: bool = False,
     _HIST_CACHE.clear()
     _TOKEN_CACHE.clear()
 
-    # Fetch news & movers once before looping through trading days (avoids redundant Kite quote sweeps)
-    log_dir = Path("logs")
-    news_symbols = get_latest_news_symbols(log_dir)
-    movers = get_live_market_movers(kite, instruments, top_n=8)
+    FETCH_FAILURES.clear()
 
     all_intraday_trades = []
     all_btst_trades = []
@@ -706,12 +641,12 @@ def run_weekend_backtest(days_back: int = 5, test_thresholds_flag: bool = False,
         print(f"{'='*60}")
 
         # Simulate Intraday
-        intraday_trades = simulate_intraday_day(kite, instruments, trade_date, news_symbols, movers, min_score=90, max_daily_trades=10)
+        intraday_trades = simulate_intraday_day(kite, trade_date)
         all_intraday_trades.extend(intraday_trades)
         print(f"   Intraday: {len(intraday_trades)} trades")
 
         # Simulate BTST
-        btst_trades = simulate_btst_day(kite, instruments, trade_date, news_symbols, movers, min_score=86, include_nifty=True)
+        btst_trades = simulate_btst_day(kite, instruments, trade_date)
         all_btst_trades.extend(btst_trades)
         print(f"   BTST: {len(btst_trades)} trades")
 

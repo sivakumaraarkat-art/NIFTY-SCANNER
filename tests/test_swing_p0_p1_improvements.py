@@ -237,3 +237,19 @@ def test_p1_sector_concentration_cap_max_two():
     assert "TCS" in selected_symbols
     assert "TATASTEEL" in selected_symbols
     assert len(selected_symbols) == 4
+
+
+def test_one_card_per_stock_when_several_strategies_match():
+    """20-Dec-2026: SUNPHARMA came twice (TREND PULLBACK + TECHNICAL SWING WATCH)."""
+    from types import SimpleNamespace
+    from trade_selection.swing_candidate_ranker import rank_trade_candidates
+    from telegram_alerts.swing_trade_alert_sender import render_swing_card
+    st = SimpleNamespace(minimum_candidate_score=0, initial_capital=200000, risk_per_trade=0.01,
+                         minimum_stock_price=0, maximum_stock_price=1e9)
+    mk = lambda sym, setup, score: {"symbol": sym, "setup": setup, "score": score, "entry": 100.0,
+                                    "stop_loss": 95.0, "atr": 2.0, "high_20d": 104.0, "reasons": []}
+    out = rank_trade_candidates([mk("SUNPHARMA", "TECHNICAL SWING WATCH", 80), mk("SUNPHARMA", "TREND PULLBACK", 90),
+                                 mk("TCS", "BREAKOUT (20D HIGH)", 85)], st)
+    assert [c["symbol"] for c in out] == ["SUNPHARMA", "TCS"]
+    assert out[0]["setup"] == "TREND PULLBACK" and out[0]["also_matched"] == ["TECHNICAL SWING WATCH"]
+    assert "also technical swing watch" in render_swing_card(1, out[0])

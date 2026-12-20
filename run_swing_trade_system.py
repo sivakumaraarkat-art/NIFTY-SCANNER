@@ -272,15 +272,33 @@ if __name__ == "__main__":
     parser.add_argument("--close-and-audit", action="store_true", help="Evaluate exits for active batch and dispatch weekly Telegram performance report + Excel")
     args = parser.parse_args()
 
+    def _market_open_today() -> bool:
+        """Exit checks need today's prices: skip them on weekends and NSE holidays (20-Dec-2026)."""
+        from datetime import date as _date
+        today = _date.today()
+        try:
+            from src.scanners.nse_holidays import is_nse_holiday
+            holiday = is_nse_holiday(today)
+        except Exception:
+            holiday = False
+        if today.weekday() >= 5 or holiday:
+            print(f"{today:%a %d %b %Y}: market closed (weekend / NSE holiday) - swing exit check skipped.")
+            return False
+        return True
+
     if args.close_and_audit:
         from src.scanners.swing_trade_exit_monitor import monitor_active_swing_trades
         from src.scanners.generate_swing_audit import generate_swing_trade_audit
         print("Running Weekly Swing Exit Evaluation & Report Generation...")
-        monitor_active_swing_trades()
-        generate_swing_trade_audit()
+        if _market_open_today():
+            monitor_active_swing_trades()
+        generate_swing_trade_audit()          # the weekly summary still goes out on a Friday holiday
     elif args.monitor_exits:
+        # Daily Mon-Thu 15:20 (cron, added 20-Dec-2026): stops, targets and the 10-day exit are caught
+        # the same day instead of waiting for Friday; each exit sends its own Telegram alert.
         from src.scanners.swing_trade_exit_monitor import monitor_active_swing_trades
-        monitor_active_swing_trades()
+        if _market_open_today():
+            monitor_active_swing_trades()
     elif args.audit:
         from src.scanners.generate_swing_audit import generate_swing_trade_audit
         generate_swing_trade_audit()
