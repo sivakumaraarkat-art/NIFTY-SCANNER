@@ -169,10 +169,10 @@ def render_swing_card(i: int, c: dict) -> str:
         facts.append(ui.plain(seg).lower() + " cap")
     if rr:
         facts.append(f"reward {rr:.1f}× risk")
-    blocks = ["┏━━━━━━━━━━━━━━━━━━━━",
-              f"┃ {ui.keycap(i)} <b>{ui.esc(c['symbol'])}</b>{' 🛢️' if is_crude else ''}   {_stars(c.get('score'))}",
-              f"┃ <i>{ui.esc(' · '.join(facts))}</i>" if facts else "",
-              "┗━━━━━━━━━━━━━━━━━━━━"]
+    # Open header, no side borders: Telegram's proportional font cannot line up a right edge.
+    blocks = [f"{ui.keycap(i)} <b>{ui.esc(c['symbol'])}</b>{' 🛢️' if is_crude else ''}   {_stars(c.get('score'))}",
+              f"<i>{ui.esc(' · '.join(facts))}</i>" if facts else "",
+              "┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄"]
     blocks = [x for x in blocks if x]
     if c.get("also_matched"):
         blocks.append("➕ <i>also " + ui.esc(" + ".join(ui.plain(x).lower() for x in c["also_matched"])) + "</i>")
