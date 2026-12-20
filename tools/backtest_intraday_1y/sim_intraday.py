@@ -429,7 +429,7 @@ def run(mk: Market, rules: Rules, expiries, days=None, record_candidates=False):
                 score = max(0, min(98, score + rules.liquidity_bonus))
                 if abs(pct) > rules.max_pct:
                     continue
-                if rules.sides == "CE" and opt != "CE":
+                if rules.sides in ("CE", "PE") and opt != rules.sides:
                     continue
                 if rules.sides == "aligned" and ((opt == "PE") != (regime == "BEARISH")):
                     continue
