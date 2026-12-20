@@ -22,8 +22,12 @@ Review fixes 20-Dec-2026:
     simply the nearest future, which can be expiring.
   • VWAP is the exchange session VWAP from the quote (average_price), candles as a fallback.
   • No signal is sent when the last trade is stale (market closed, MCX holiday).
-  • NEUTRAL bias sends no trade cards; --close sends levels only, no buy cards.
+  • NEUTRAL bias sends no trade cards; --close sends the day summary + levels, no buy cards.
+  • --levels-only (10:00 and 21:00 runs): no buy cards. The Sep-Dec 2026 backtest lost at those
+    hours (PF 0.75 / 0.48) and made money at 17:30 / 19:30 (PF 1.25 / 1.26).
   • Options expiring today are skipped: the next series is used.
+  • Each sent signal's trade cards are logged (logs/crude_alerts_YYYYMMDD.jsonl); the 00:00
+    session-close message reviews them on real 1-minute option prices: T2 / stop / open at close.
 
 Usage:
   python src/scanners/crude_master_analyzer.py
@@ -60,6 +64,8 @@ if sys.platform == "win32":
 IST = timezone(timedelta(hours=5, minutes=30))
 CRUDE_MULTIPLIER = {"CRUDEOIL": 100, "CRUDEOILM": 10}   # barrels per lot; Kite's lot_size is 1 on MCX
 STALE_QUOTE_MINUTES = 15                                   # older last trade = market closed / holiday
+STRONG_GAP = 60      # trade only when bull and bear technical points (PCR excluded) differ by more than this
+                     # (Sep-Dec 2026 backtest, 17:30+19:30: PF 1.26 -> 1.74, drawdown -45k -> -24k per lot)
 
 
 def contract_multiplier(name: str) -> int:
@@ -191,8 +197,122 @@ def _send_telegram(html_text: str) -> bool:
     return ok
 
 
+# ── Session-close review of the day's alerts ─────────────────────────────────
+def is_strong(tech_gap: Optional[float]) -> bool:
+    return tech_gap is None or float(tech_gap) > STRONG_GAP          # None: old payloads / tests without the gap
+
+
+def card_plans(plans: List[Dict[str, Any]], bias: str, tech_gap: Optional[float] = None) -> List[Dict[str, Any]]:
+    """The one buy card a signal shows: the primary ATM option, and only on a strong signal.
+    (The ITM card was the same bet again and doubled the risk; the backtest is ATM only.)"""
+    if bias == "NEUTRAL" or not is_strong(tech_gap):
+        return []
+    return [x for x in plans if x["role"].upper().startswith("PRIMARY ATM")][:1]
+
+
+def _alert_log(session_date: str) -> Path:
+    return ROOT / "logs" / f"crude_alerts_{session_date.replace('-', '')}.jsonl"
+
+
+def record_alert(session_date: str, sent_at: datetime, bias: str, plans: List[Dict[str, Any]],
+                 tech_gap: Optional[float] = None) -> None:
+    cards = card_plans(plans, bias, tech_gap)
+    if not cards:
+        return
+    path = _alert_log(session_date)
+    path.parent.mkdir(exist_ok=True)
+    keep = ("role", "tradingsymbol", "instrument_token", "type", "strike", "ltp", "sl", "t1", "t2", "barrels_per_lot")
+    with path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps({"sent_at": sent_at.isoformat(), "bias": bias,
+                            "cards": [{k: c.get(k) for k in keep} for c in cards]}, default=str) + "\n")
+
+
+def load_alerts(session_date: str) -> List[Dict[str, Any]]:
+    path = _alert_log(session_date)
+    if not path.exists():
+        return []
+    out = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        try:
+            out.append(json.loads(line))
+        except ValueError:
+            continue
+    return out
+
+
+def _bar_time(b: Dict[str, Any]) -> datetime:
+    d = b["date"]
+    d = d if isinstance(d, datetime) else datetime.fromisoformat(str(d))
+    return d.replace(tzinfo=None)
+
+
+def review_card(kite: Any, card: Dict[str, Any], sent_at: datetime, session_end: datetime) -> Dict[str, Any]:
+    """Live card rule: all out at T2 or the stop, else marked at the last trade. If one bar
+    touches both, the stop counts. Records when T1 was first touched and when the trade ended."""
+    entry, sl, t1, t2 = (float(card[k]) for k in ("ltp", "sl", "t1", "t2"))
+    res = {"card": card, "sent_at": sent_at, "outcome": "no data", "exit": None, "exit_time": None,
+           "t1_time": None, "t1_hit": False, "pnl": None}
+    if not card.get("instrument_token") or entry <= 0:
+        return res
+    try:
+        bars = kite.historical_data(card["instrument_token"], sent_at.replace(tzinfo=None),
+                                    session_end.replace(tzinfo=None), "minute")
+    except Exception as exc:                                  # noqa: BLE001 - review is best effort
+        print(f"⚠️ Close review: no minute data for {card.get('tradingsymbol')} ({type(exc).__name__})")
+        return res
+    start = sent_at.replace(tzinfo=None)
+    bars = [b for b in bars if _bar_time(b) > start]
+    if not bars:
+        return res
+    outcome, exit_px, exit_time = "close", float(bars[-1]["close"]), _bar_time(bars[-1])
+    for b in bars:
+        if float(b["low"]) <= sl:
+            outcome, exit_px, exit_time = "stop", sl, _bar_time(b)
+            break
+        if float(b["high"]) >= t1 and res["t1_time"] is None:
+            res["t1_time"], res["t1_hit"] = _bar_time(b), True
+        if float(b["high"]) >= t2:
+            outcome, exit_px, exit_time = "target", t2, _bar_time(b)
+            break
+    res.update(outcome=outcome, exit=exit_px, exit_time=exit_time,
+               pnl=(exit_px - entry) * float(card.get("barrels_per_lot") or 100))
+    return res
+
+
+_OUTCOME = {"target": ("🏁", "TARGET"), "stop": ("🛑", "STOP LOSS"), "close": ("⏹", "SESSION CLOSE")}
+
+
+def render_close_review(reviews: List[Dict[str, Any]]) -> str:
+    """Day summary: one result line, then per trade buy time/price -> (T1) -> exit time/price."""
+    done = [r for r in reviews if r["pnl"] is not None]
+    if not reviews:
+        return ui.join("📋 <b>TODAY'S TRADES</b>", ui.note("No crude trade alerts today."))
+    total = sum(r["pnl"] for r in done)
+    count = {k: sum(1 for r in done if r["outcome"] == k) for k in _OUTCOME}
+    dot = "🟢" if total > 0 else "🔴" if total < 0 else "⚪"
+    lines = [f"{dot} Net <b>{ui.rupees(total, 0, signed=True)}</b>  <i>1 lot each · before charges</i>",
+             f"🏁 {count['target']} target · 🛑 {count['stop']} stop · ⏹ {count['close']} at close"
+             + (f" · ⚪ {len(reviews) - len(done)} no data" if len(done) < len(reviews) else ""),
+             ui.RULE]
+    for i, r in enumerate(reviews, 1):
+        c = r["card"]
+        name = ui.esc(f"{int(float(c['strike']))} {c['type']}")
+        if r["pnl"] is None:
+            lines += [f"{ui.keycap(i)} <b>{name}</b> · ⚪ no price data",
+                      f"🔵 {r['sent_at']:%H:%M}  buy  <b>₹{float(c['ltp']):,.1f}</b>", ""]
+            continue
+        icon, word = _OUTCOME[r["outcome"]]
+        lines.append(f"{ui.keycap(i)} <b>{name}</b> · {icon} {word} · <b>{ui.rupees(r['pnl'], 0, signed=True)}</b>")
+        lines.append(f"🔵 {r['sent_at']:%H:%M}  buy  <b>₹{float(c['ltp']):,.1f}</b>")
+        if r["t1_time"] and r["outcome"] != "target":
+            lines.append(f"🎯 {r['t1_time']:%H:%M}  T1 touched  <b>₹{float(c['t1']):,.1f}</b>")
+        lines.append(f"{icon} {r['exit_time']:%H:%M}  exit  <b>₹{r['exit']:,.1f}</b>")
+        lines.append("")
+    return "\n".join(lines).rstrip()
+
+
 def render_crude_signal(p: Dict[str, Any], future: str, chg_pct: float, plans: List[Dict[str, Any]],
-                        close: bool = False) -> str:
+                        close: bool = False, review: Optional[str] = None, levels_only: bool = False) -> str:
     bias = p["bias"]
     icon = {"BULLISH": "🟢", "BEARISH": "🔴"}.get(bias, "⚪")
     ltp, vwap = float(p["future_ltp"]), float(p["vwap"])
@@ -208,20 +328,32 @@ def render_crude_signal(p: Dict[str, Any], future: str, chg_pct: float, plans: L
     ])
     pivots = ui.note(f"Pivots S2 {piv['s2']:.0f} · S1 {piv['s1']:.0f} · P {piv['pivot']:.0f} · R1 {piv['r1']:.0f} · R2 {piv['r2']:.0f}")
     cards = []
-    trade_plans = [] if (close or bias == "NEUTRAL") else [x for x in plans if "HEDGE" not in x["role"].upper()][:2]
+    trade_plans = [] if (close or levels_only) else card_plans(plans, bias, p.get("tech_gap"))
     for i, pl in enumerate(trade_plans, 1):
         cards.append(ui.option_card(
             f"{i} · BUY {ui.short_contract(pl['tradingsymbol'])}", "🟢" if pl["type"] == "CE" else "🔴",
             [ui.plain(pl["role"]).lower(), f"spread {float(pl['spread_pct']):.1f}%", f"OI {int(pl['oi']):,}"],
             float(pl["ltp"]), float(pl["sl"]), float(pl["t1"]), float(pl["t2"]),
             [("1 lot", ui.rupees(float(pl["capital_1lot"]), 0)), ("Loss at stop", ui.rupees(float(pl["risk_1lot"]), 0))]))
-    title = f"MCX crude · session close · {bias.lower()}" if close else f"MCX crude · {bias.lower()}"
-    head = ui.join(ui.header(icon, title,
-                             f"{ui.short_contract(future)} · conviction {p['conviction']}/100"), market, pivots)
+    stamp = f"{ui.now_ist():%a %d %b · %H:%M} · {ui.short_contract(future)}"
+    if close:
+        session = p.get("session_date")
+        day = datetime.fromisoformat(session).strftime("%a %d %b") if session else f"{ui.now_ist():%a %d %b}"
+        return ui.join(
+            ui.header("🛢️", "MCX crude · day summary", f"{day} · session closed · {ui.short_contract(future)}"),
+            review or "", ui.RULE,
+            f"🔭 <b>NEXT SESSION LEVELS</b> · {icon} {bias.lower()}", market, pivots,
+            ui.note("Levels for planning, not a trade signal."), ui.footer("signal, not advice"))
+    title = f"MCX crude · levels · {bias.lower()}" if levels_only else f"MCX crude · {bias.lower()}"
+    head = ui.join(ui.header(icon, title, stamp), market, pivots)
     hedge = next((pl for pl in plans if "HEDGE" in pl["role"].upper()), None)
     closing = []
-    if close:
-        closing.append(ui.note("Session closed: levels for the next session, not a trade signal."))
+    if levels_only:
+        closing.append(ui.note("Levels only at this hour. Trade alerts come at 17:30 and 19:30 "
+                               "(backtest: 10:00 and 21:00 alerts lost money)."))
+    elif not trade_plans and bias != "NEUTRAL" and not is_strong(p.get("tech_gap")):
+        closing.append(ui.note(f"Weak signal (indicator gap {int(p['tech_gap'])} of 85; trade needs over {STRONG_GAP}): "
+                               "no trade."))
     elif not trade_plans:
         closing.append(ui.note("No clear side (bull and bear points equal): no trade."))
     if hedge and trade_plans:
@@ -233,7 +365,8 @@ def render_crude_signal(p: Dict[str, Any], future: str, chg_pct: float, plans: L
     return ui.scan_message(head, cards, closing)
 
 
-def run_analysis(send_tg: bool = False, save_json: bool = False, close: bool = False) -> Dict[str, Any]:
+def run_analysis(send_tg: bool = False, save_json: bool = False, close: bool = False,
+                 levels_only: bool = False) -> Dict[str, Any]:
     now_ist = datetime.now(IST)
     today = now_ist.date()
     today_str = today.strftime("%Y-%m-%d")
@@ -359,6 +492,7 @@ def run_analysis(send_tg: bool = False, save_json: bool = False, close: bool = F
 
         entry = {
             "tradingsymbol": o["tradingsymbol"],
+            "instrument_token": o.get("instrument_token"),
             "strike": st,
             "type": ot,
             "lot_size": int(o.get("lot_size", 100) or 100),
@@ -406,15 +540,18 @@ def run_analysis(send_tg: bool = False, save_json: bool = False, close: bool = F
     elif rsi14 <= 45:
         bear_pts += 15
 
-    if pcr >= 1.15:
-        bull_pts += 15
-    elif 0 < pcr <= 0.85:
-        bear_pts += 15
+    pcr_bull = 15 if pcr >= 1.15 else 0
+    pcr_bear = 15 if 0 < pcr <= 0.85 else 0
+    bull_pts += pcr_bull
+    bear_pts += pcr_bear
 
     if af_ltp >= af_open:
         bull_pts += 10
     else:
         bear_pts += 10
+    # Technical agreement without PCR (no PCR history to backtest it). Over 60 of 85 = nearly all agree;
+    # PCR's 15 points can then never flip the side.
+    tech_gap = abs((bull_pts - pcr_bull) - (bear_pts - pcr_bear))
 
     if bull_pts > bear_pts:
         bias = "BULLISH"
@@ -450,6 +587,7 @@ def run_analysis(send_tg: bool = False, save_json: bool = False, close: bool = F
         return {
             "role": label,
             "tradingsymbol": opt["tradingsymbol"],
+            "instrument_token": opt.get("instrument_token"),
             "strike": opt["strike"],
             "type": opt["type"],
             "ltp": ltp,
@@ -483,7 +621,8 @@ def run_analysis(send_tg: bool = False, save_json: bool = False, close: bool = F
     if next_fut:
         nf_ltp = float(fut_quotes.get(f"MCX:{next_fut['tradingsymbol']}", {}).get("last_price", 0.0) or 0.0)
         print(f"Next Future:   {next_fut['tradingsymbol']} (Exp {next_fut['_exp']}) | LTP: ₹{nf_ltp:,.1f}")
-    print(f"Bias:          {bias} (Conviction: {conviction}/100 | Bull {bull_pts} vs Bear {bear_pts})")
+    print(f"Bias:          {bias} (Bull {bull_pts} vs Bear {bear_pts} | technical gap {tech_gap}/85: "
+          f"{'STRONG - trade card' if tech_gap > STRONG_GAP else 'weak - no trade card'})")
     print("-" * 88)
     print(f"• Today VWAP:     ₹{current_vwap:,.1f} (Spot {'ABOVE' if af_ltp >= current_vwap else 'BELOW'} by {abs(af_ltp - current_vwap):.1f} pts)")
     print(f"• 15m EMAs:       EMA9 ₹{ema9:,.1f} | EMA21 ₹{ema21:,.1f} | EMA50 ₹{ema50:,.1f}")
@@ -508,7 +647,7 @@ def run_analysis(send_tg: bool = False, save_json: bool = False, close: bool = F
 
     summary_payload = {
         "timestamp_ist": now_ist.isoformat(),
-        "mode": "close" if close else "signal",
+        "mode": "close" if close else "levels" if levels_only else "signal",
         "session_date": session_date_str,
         "last_trade_age_min": round(trade_age, 1) if trade_age is not None else None,
         "active_future": active_fut["tradingsymbol"],
@@ -528,6 +667,8 @@ def run_analysis(send_tg: bool = False, save_json: bool = False, close: bool = F
         "major_support": max_pe_strike,
         "bias": bias,
         "conviction": conviction,
+        "tech_gap": tech_gap,
+        "strong_signal": tech_gap > STRONG_GAP,
         "recommended_strikes": plans,
     }
 
@@ -536,8 +677,20 @@ def run_analysis(send_tg: bool = False, save_json: bool = False, close: bool = F
         age = "unknown" if trade_age is None else f"{trade_age:.0f} min"
         print(f"⏸️ Telegram skipped: last {active_fut['tradingsymbol']} trade {age} ago (market closed or MCX holiday).")
     elif send_tg and plans:
-        tg_msg = render_crude_signal(summary_payload, active_fut["tradingsymbol"], af_chg_pct, plans, close=close)
-        _send_telegram(tg_msg)
+        review = None
+        if close:
+            session_end = datetime.fromisoformat(session_date_str).replace(hour=23, minute=59, tzinfo=IST)
+            reviews = [review_card(kite, card, datetime.fromisoformat(a["sent_at"]), session_end)
+                       for a in load_alerts(session_date_str) for card in a["cards"]]
+            review = render_close_review(reviews)
+            summary_payload["alert_review"] = [
+                {"sent_at": r["sent_at"].isoformat(), "tradingsymbol": r["card"]["tradingsymbol"],
+                 "entry": r["card"]["ltp"], "outcome": r["outcome"], "exit": r["exit"],
+                 "exit_time": r["exit_time"].isoformat() if r["exit_time"] else None, "pnl": r["pnl"]} for r in reviews]
+        tg_msg = render_crude_signal(summary_payload, active_fut["tradingsymbol"], af_chg_pct, plans, close=close,
+                                     review=review, levels_only=levels_only)
+        if _send_telegram(tg_msg) and not close and not levels_only:
+            record_alert(session_date_str, now_ist, bias, plans, tech_gap)
 
     if save_json:
         log_dir = ROOT / "logs"
@@ -553,9 +706,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="MCX Crude Oil Master Technical & Options Analyzer")
     parser.add_argument("--telegram", action="store_true", help="Dispatch top strike summary to Telegram")
     parser.add_argument("--save-json", action="store_true", help="Save analysis output to logs/")
-    parser.add_argument("--close", action="store_true", help="Session-close summary: levels only, no buy cards")
+    parser.add_argument("--close", action="store_true", help="Session-close day summary: review of today's alerts + levels")
+    parser.add_argument("--levels-only", action="store_true",
+                        help="Market levels without buy cards (10:00 and 21:00 runs; backtest 20-Dec-2026)")
     args = parser.parse_args()
-    run_analysis(send_tg=args.telegram, save_json=args.save_json, close=args.close)
+    run_analysis(send_tg=args.telegram, save_json=args.save_json, close=args.close, levels_only=args.levels_only)
 
 
 if __name__ == "__main__":

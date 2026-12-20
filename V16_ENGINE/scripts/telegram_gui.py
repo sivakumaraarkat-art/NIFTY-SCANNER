@@ -367,7 +367,8 @@ class TelegramGUI:
             f"{data.get('quality', 'N/A')} / {data.get('confidence', 'N/A')}",
         ))
         message = _join(
-            _hdr(dot, f"New trade · NIFTY {_strike(data.get('strike'))} {option_type}",
+            _hdr(dot, ("Scalp trade" if str(data.get("entry_mode", "NORMAL")).upper() == "SCALP" else "New trade")
+                 + f" · NIFTY {_strike(data.get('strike'))} {option_type}",
                  f"{format_time_12h(data.get('entry_time'))} · expiry {data.get('expiry', 'N/A')} · #{data.get('trade_id', 'N/A')}"),
             RULE,
             _ladder(entry, [("Target", target)], sl, buy_label="BUY"),
@@ -375,7 +376,7 @@ class TelegramGUI:
             f"<i>{html_escape(context)}</i>",
             f"💡 {html_escape(str(data.get('entry_reason', 'V14.9 confirmation')))}",
             RULE,
-            f"<i>Paper trade · {html_escape(str(data.get('entry_mode', 'NORMAL')).lower())} entry · stop checked by polling</i>",
+            f"<i>Paper trade · {html_escape(str(data.get('entry_mode', 'NORMAL')).upper())} entry · stop checked by polling</i>",
         )
         return self.send(message)
 

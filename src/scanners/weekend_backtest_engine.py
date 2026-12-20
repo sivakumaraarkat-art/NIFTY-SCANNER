@@ -48,12 +48,15 @@ IST = datetime.now().astimezone().tzinfo
 _LAST_KITE_CALL_TS = 0.0
 _TOKEN_CACHE: Dict[str, Optional[int]] = {}
 _HIST_CACHE: Dict[Tuple[int, str], pd.DataFrame] = {}
+FETCH_FAILURES: List[str] = []      # downloads that still failed after every retry (shown in the report)
 
 
-def _kite_call_with_retry(fn, *args, min_interval: float = 0.40, max_retries: int = 4, **kwargs):
-    """Execute a Kite API call with rate limiting and exponential backoff on 429/Too many requests."""
+def _kite_call_with_retry(fn, *args, min_interval: float = 0.40, max_retries: int = 6, **kwargs):
+    """Execute a Kite API call with rate limiting and exponential backoff on 429/Too many requests.
+    Six retries over about 50 s (Kite allows 3 historical requests a second per app, shared with
+    every other job on the VM)."""
     global _LAST_KITE_CALL_TS
-    backoff_schedule = [1.2, 2.5, 5.0, 8.0]
+    backoff_schedule = [1.2, 2.5, 5.0, 8.0, 12.0, 20.0]
 
     for attempt in range(max_retries + 1):
         elapsed = time_mod.monotonic() - _LAST_KITE_CALL_TS
@@ -106,6 +109,7 @@ def fetch_historical_5min(kite, instrument_token: int, from_date: datetime, to_d
         return df
     except Exception as e:
         print(f"  ⚠️ Historical fetch error for token {instrument_token}: {e}")
+        FETCH_FAILURES.append(f"{instrument_token} {from_date:%d-%b}: {str(e)[:60]}")
         return pd.DataFrame()
 
 
@@ -568,6 +572,8 @@ def generate_telegram_report(period_start: datetime, period_end: datetime,
         ui.THIN, block("⚡ Intraday", intraday_trades), block("🌙 BTST", btst_trades),
         ui.THIN, "<b>Score threshold</b>  <i>(* = live setting)</i>", ui.table(sens, "lrrr"),
         (ui.THIN + "\n<b>Weak symbols</b>\n" + "\n".join(flags)) if flags else "",
+        ui.note(f"⚠️ {len(FETCH_FAILURES)} price downloads failed after retries: some trades may be missing.")
+        if FETCH_FAILURES else "",
         ui.footer("backtest, before slippage"))
 
 

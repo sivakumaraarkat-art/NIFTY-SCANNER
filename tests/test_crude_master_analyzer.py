@@ -111,7 +111,7 @@ def test_vwap_falls_back_to_candles_when_quote_has_none(run):
 
 def test_fresh_quote_sends_signal_with_trade_cards(run):
     p, sent = run(FakeKite(NOW.date(), NOW, last_trade_age_min=1), NOW, send_tg=True)
-    assert len(sent) == 1 and "BUY" in sent[0] and "session close" not in sent[0]
+    assert len(sent) == 1 and "BUY" in sent[0] and "day summary" not in sent[0].lower()
     assert p["mode"] == "signal" and p["last_trade_age_min"] == pytest.approx(1.0, abs=0.1)
 
 
@@ -124,8 +124,8 @@ def test_stale_quote_sends_nothing(run, capsys):
 def test_close_mode_has_levels_but_no_buy_cards(run, tmp_path):
     late = NOW.replace(hour=23, minute=58)
     p, sent = run(FakeKite(late.date(), late, last_trade_age_min=4), late, send_tg=True, save_json=True, close=True)
-    assert len(sent) == 1 and "session close" in sent[0].lower() and "BUY" not in sent[0]
-    assert "not a trade signal" in sent[0]
+    assert len(sent) == 1 and "day summary" in sent[0].lower() and "BUY" not in sent[0]
+    assert "not a trade signal" in sent[0] and "NEXT SESSION LEVELS" in sent[0]
     assert p["mode"] == "close" and p["session_date"] == "2026-12-16"
     assert list((tmp_path / "logs").glob("crude_master_*.json"))
 
@@ -158,3 +158,103 @@ def test_helpers():
     now = datetime(2026, 12, 18, 23, 58, tzinfo=IST)
     assert cma.last_trade_age_minutes({"last_trade_time": datetime(2026, 12, 18, 23, 54, 50)}, now) == pytest.approx(3.17, abs=0.01)
     assert cma.last_trade_age_minutes({}, now) is None
+
+
+class ReviewKite(FakeKite):
+    """Option minute bars after the alert: rises to T2 (300 -> 450) for calls, falls to the stop for puts."""
+
+    def historical_data(self, token, frm, to, interval):
+        if interval != "minute":
+            return super().historical_data(token, frm, to, interval)
+        self.historical_calls.append(token)
+        sym = next(i["tradingsymbol"] for i in self.inst if i["instrument_token"] == token)
+        start = frm if isinstance(frm, datetime) else datetime.fromisoformat(str(frm))
+        rows, px = [], 300.0
+        for i in range(1, 120):
+            px += 2.0 if sym.endswith("CE") else -1.0
+            rows.append({"date": start + timedelta(minutes=i), "open": px, "high": px + 1, "low": px - 1, "close": px})
+        return rows
+
+
+def test_signal_is_logged_and_reviewed_at_session_close(run, tmp_path):
+    kite = ReviewKite(NOW.date(), NOW, last_trade_age_min=1)
+    p, sent = run(kite, NOW, send_tg=True)
+    log = tmp_path / "logs" / "crude_alerts_20261216.jsonl"
+    assert log.exists() and len(log.read_text().splitlines()) == 1
+    cards = cma.load_alerts("2026-12-16")[0]["cards"]
+    assert len(cards) == 1 and cards[0]["role"].startswith("PRIMARY ATM") and cards[0]["instrument_token"]
+
+    late = NOW.replace(hour=23, minute=58)
+    kite2 = ReviewKite(late.date(), late, last_trade_age_min=4)
+    p2, sent2 = run(kite2, late, send_tg=True, close=True)
+    msg = sent2[-1]
+    assert "BUY" not in msg and "TARGET" in msg
+    assert "19:30  buy" in msg and "20:45  exit" in msg            # 300 + 2/min, high +1: T2 450 after 75 min
+    assert [r["outcome"] for r in p2["alert_review"]] == ["target"]
+    assert p2["alert_review"][0]["pnl"] == pytest.approx((cards[0]["t2"] - cards[0]["ltp"]) * 100)
+
+
+def test_close_review_says_when_there_were_no_alerts(run):
+    late = NOW.replace(hour=23, minute=58)
+    _, sent = run(FakeKite(late.date(), late, last_trade_age_min=4), late, send_tg=True, close=True)
+    assert "No crude trade alerts today" in sent[-1]
+
+
+def test_levels_only_run_sends_no_cards_and_logs_nothing(run, tmp_path):
+    p, sent = run(FakeKite(NOW.date(), NOW, last_trade_age_min=1), NOW, send_tg=True, levels_only=True)
+    assert len(sent) == 1 and "BUY" not in sent[0] and "LEVELS" in sent[0] and "17:30 and 19:30" in sent[0]
+    assert p["mode"] == "levels" and not (tmp_path / "logs" / "crude_alerts_20261216.jsonl").exists()
+
+
+def test_review_card_stop_first_and_open_at_close():
+    sent_at = datetime(2026, 12, 16, 17, 30, tzinfo=IST)
+    end = sent_at.replace(hour=23, minute=59)
+    card = {"tradingsymbol": "X", "instrument_token": 1, "type": "PE", "strike": 7500, "ltp": 300.0,
+            "sl": 246.0, "t1": 375.0, "t2": 450.0, "barrels_per_lot": 100}
+
+    class K:
+        def __init__(self, bars): self.bars = bars
+        def historical_data(self, *a): return self.bars
+
+    b = lambda m, lo, hi, c: {"date": datetime(2026, 12, 16, 17, 30) + timedelta(minutes=m), "low": lo, "high": hi, "close": c}
+    r = cma.review_card(K([b(1, 240, 460, 300)]), card, sent_at, end)          # both touched in one bar: stop counts
+    assert r["outcome"] == "stop" and r["pnl"] == pytest.approx(-5400) and r["exit_time"].strftime("%H:%M") == "17:31"
+    r = cma.review_card(K([b(1, 290, 380, 370), b(2, 330, 340, 335)]), card, sent_at, end)
+    assert r["outcome"] == "close" and r["t1_hit"] and r["pnl"] == pytest.approx(3500)
+    text = cma.render_close_review([r])
+    assert "SESSION CLOSE" in text and "17:31  T1 touched" in text and "17:32  exit" in text and "+₹3,500" in text
+
+
+PLANS = [{"role": "PRIMARY ATM (BULLISH)", "tradingsymbol": "CRUDEOIL27JAN7500CE", "type": "CE", "ltp": 300.0, "sl": 246.0,
+          "t1": 375.0, "t2": 450.0, "spread_pct": 0.3, "oi": 1000, "capital_1lot": 30000, "risk_1lot": 5400},
+         {"role": "HIGH-DELTA ITM (BULLISH)", "tradingsymbol": "CRUDEOIL27JAN7450CE", "type": "CE", "ltp": 330.0, "sl": 283.8,
+          "t1": 412.5, "t2": 495.0, "spread_pct": 0.3, "oi": 900, "capital_1lot": 33000, "risk_1lot": 4620},
+         {"role": "REVERSAL HEDGE (ONLY ON VWAP BREAK)", "tradingsymbol": "CRUDEOIL27JAN7500PE", "type": "PE", "ltp": 290.0,
+          "sl": 237.8, "t1": 362.5, "t2": 435.0, "spread_pct": 0.3, "oi": 1000, "capital_1lot": 29000, "risk_1lot": 5220}]
+BASE = {"bias": "BULLISH", "future_ltp": 7510, "vwap": 7480, "rsi14": 60, "pcr": 1.0, "max_pain": 7500,
+        "major_support": 7400, "major_resistance": 7600, "conviction": 90,
+        "pivots": {"s2": 7300, "s1": 7400, "pivot": 7500, "r1": 7600, "r2": 7700}}
+
+
+def test_strong_signal_sends_one_atm_card_only():
+    text = cma.render_crude_signal(dict(BASE, tech_gap=85), "CRUDEOIL27JANFUT", 0.4, PLANS)
+    assert "1️⃣" in text and "2️⃣" not in text and "7500CE" in text.replace(" ", "") and "7450" not in text
+
+
+def test_weak_signal_sends_levels_and_says_why():
+    text = cma.render_crude_signal(dict(BASE, tech_gap=60), "CRUDEOIL27JANFUT", 0.4, PLANS)
+    assert "BUY" not in text and "Weak signal" in text and "60 of 85" in text
+    assert cma.card_plans(PLANS, "BULLISH", 60) == [] and len(cma.card_plans(PLANS, "BULLISH", 65)) == 1
+
+
+def test_weak_signal_is_not_logged(tmp_path, monkeypatch):
+    monkeypatch.setattr(cma, "ROOT", tmp_path)
+    cma.record_alert("2026-12-16", NOW, "BULLISH", PLANS, tech_gap=40)
+    assert cma.load_alerts("2026-12-16") == []
+    cma.record_alert("2026-12-16", NOW, "BULLISH", PLANS, tech_gap=75)
+    assert [c["tradingsymbol"] for c in cma.load_alerts("2026-12-16")[0]["cards"]] == ["CRUDEOIL27JAN7500CE"]
+
+
+def test_payload_reports_tech_gap_without_pcr(run):
+    p, _ = run(FakeKite(NOW.date(), NOW), NOW)
+    assert 0 <= p["tech_gap"] <= 85 and p["strong_signal"] == (p["tech_gap"] > 60)
