@@ -84,3 +84,21 @@ one trade a day ₹31.3k. Exits: 25 at 2×, 48 settled. 8 of 13 months positive;
   `vm_crontab_master.txt` (15:50 summary Mon-Thu).
 - Tests: `tests/test_hero_zero_upgrade.py`, `tests/test_hero_zero_live_fixes.py` (30 Hero-Zero tests pass).
 - Backtest: `tools/backtest_hero_zero_1y/` (sim_hz.py, calib2.py, run_live.py, tune.py, single.py, wide.py, final.py).
+
+## Follow-up: SENSEX at-the-money test (20-Dec-2026) — not adopted
+
+Script: `tools/backtest_hero_zero_1y/sensex_atm.py`. Live SENSEX vs strikes near the money (wider premium bands, NIFTY-style
+order limit), 4 lots, with and without the stop, at IV 1.25× and 1.6× VIX (each ± 15%).
+
+| Variant (full year, mid IV) | IV 1.25× VIX | IV 1.6× VIX | Strike / avg fill |
+|---|---|---|---|
+| Live ₹8-15 band | +₹2,083 | −₹1,092 | 170 pts OTM / ₹12 |
+| ₹20-60 band, no stop | +₹28,014 (DD −₹18.7k) | +₹9,878 | 29 pts OTM / ₹40 |
+| ₹25-90 band, no stop | +₹4,932 (DD −₹38.2k) | −₹35,509 | 21 pts ITM / ₹67 |
+| ₹30-120 band, no stop | +₹54,832 (DD −₹35.8k) | −₹11,566 | 60 pts ITM / ₹92 |
+
+Why not adopted: the result changes sign with the IV assumption, and SENSEX near-the-money IV has never been
+calibrated (the 5 logged quotes are all far OTM). Neighbouring bands disagree (25-90 ≈ 0, 30-120 big), and the
+20-60 band lost in the held-out months at mid IV. The drawdown grows 7-13× because each trade costs ₹3-7k instead of ₹1k.
+Only 30-120 / no stop beat live in both halves at every IV level, and only under the 1.25× assumption.
+Next step that would settle it: log real SENSEX ATM quotes at 14:30 on a few expiries to calibrate the IV.
