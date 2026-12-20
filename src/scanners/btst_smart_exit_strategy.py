@@ -68,10 +68,8 @@ def find_file(filename: str) -> Optional[Path]:
     """Find a configuration or token file across all standard repo directories."""
     candidates = [
         Path(f"D:/NiftyScanner/{filename}"),
-        Path(f"D:/NiftyScanner/VM/nifty_v14_7/{filename}"),
         Path(f"D:/NiftyScanner/PORTFOLIO_PEAK_EXIT_GUARD/{filename}"),
         Path(f"/home/ubuntu/NiftyScanner/{filename}"),
-        Path(f"/home/ubuntu/NiftyScanner/nifty_v14_7/{filename}"),
         Path(f"/home/ubuntu/NiftyScanner/STOCK_SWING_V1_updated/{filename}"),
         Path(__file__).resolve().parent / filename,
         Path(__file__).resolve().parents[1] / filename,

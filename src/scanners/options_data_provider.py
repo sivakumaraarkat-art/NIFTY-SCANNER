@@ -327,7 +327,6 @@ def get_kite_client(max_retries: int = 3, retry_delay: float = 1.0) -> Optional[
     token_candidates = [
         Path("/home/ubuntu/NiftyScanner/.kite_access_token"),
         Path("/home/ubuntu/NiftyScanner/STOCK_SWING_V1_updated/.kite_access_token"),
-        Path("/home/ubuntu/NiftyScanner/nifty_v14_7/.kite_access_token"),
         Path("/home/ubuntu/NiftyScanner/PORTFOLIO_PEAK_EXIT_GUARD/.kite_access_token"),
         Path("D:/NiftyScanner/.kite_access_token"),
         Path.home() / ".kite_access_token",
@@ -338,7 +337,6 @@ def get_kite_client(max_retries: int = 3, retry_delay: float = 1.0) -> Optional[
     key_candidates = [
         Path("/home/ubuntu/NiftyScanner/.kite_api_key"),
         Path("/home/ubuntu/NiftyScanner/STOCK_SWING_V1_updated/.kite_api_key"),
-        Path("/home/ubuntu/NiftyScanner/nifty_v14_7/.kite_api_key"),
         Path("D:/NiftyScanner/.kite_api_key"),
         Path.home() / ".kite_api_key",
         Path(".kite_api_key"),
@@ -396,14 +394,11 @@ def get_kite_client(max_retries: int = 3, retry_delay: float = 1.0) -> Optional[
         """Attempt automated Kite token generation if expired or missing."""
         import subprocess
         auth_script_candidates = [
-            Path("/home/ubuntu/NiftyScanner/nifty_v14_7/scripts/auto_kite_auth.py"),
+            Path("/home/ubuntu/NiftyScanner/v16_stage_20261218/scripts/auto_kite_auth.py"),
             Path("/home/ubuntu/NiftyScanner/STOCK_SWING_V1_updated/scripts/auto_kite_auth.py"),
-            Path(__file__).resolve().parents[3] / "nifty_v14_7" / "scripts" / "auto_kite_auth.py",
-            Path("D:/NiftyScanner/nifty_v14_7/scripts/auto_kite_auth.py"),
         ]
         python_candidates = [
-            "/home/ubuntu/NiftyScanner/nifty_v14_7/.venv/bin/python",
-            "/home/ubuntu/NiftyScanner/nifty_v14_7/venv/bin/python",
+            "/home/ubuntu/NiftyScanner/v16_stage_20261218/.venv/bin/python",
             sys.executable,
         ]
         script_path = next((p for p in auth_script_candidates if p.exists()), None)
