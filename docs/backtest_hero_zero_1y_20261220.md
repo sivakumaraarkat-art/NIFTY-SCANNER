@@ -31,7 +31,7 @@ NIFTY: one change, kept because it beat the live rules in **both** halves of the
 | Job | Time (Mon-Fri, runs only on expiry days) | Verdict |
 |---|---|---|
 | NIFTY scan + GTT | 14:30, 14:55 | **OK.** Both runs together beat any single time (14:55 alone and 15:00/15:10 were worse in the held-out months). |
-| SENSEX scan, alert only | 14:00, 15:05 | Works, but these times lost in the backtest held-out (14:00 −₹5.5k, 15:05 −₹1.4k). They place no order; suggest removing them so they are not traded by hand. Not changed. |
+| SENSEX scan, alert only | 14:00, 15:05 | Works, but these times lost in the backtest held-out (14:00 −₹5.5k, 15:05 −₹1.4k). They placed no order. **Removed 20-Dec-2026** at the user's request. |
 | SENSEX scan + GTT | 14:30 | OK (the best SENSEX time tested). |
 | Fill sentinel (hero mode) | every 2 min 14:30-14:58 and 15:00-15:26, plus 14:32 / 15:07 | OK. A fill after 15:26 gets no target GTT (it simply settles). |
 | 15:50 summary | **Mon, Tue, Thu** | **Gap: fixed to Mon-Thu.** When Thursday is a holiday the SENSEX expiry moves to Wednesday (next: Wed 14-Apr-2027, Thu 15-Apr holiday) and no summary was sent. Mon already covers the NIFTY shift (next: Mon 25-Jan-2027). On a day without alerts it does nothing. |
@@ -75,8 +75,7 @@ one trade a day ₹31.3k. Exits: 25 at 2×, 48 settled. 8 of 13 months positive;
 ## Suggestions not made in code
 
 - Watch NIFTY live/paper for 6-8 expiries; switch the stop back with `HERO_ZERO_NO_STOP_INDICES=` (empty) in `.env`.
-- SENSEX: consider pausing its auto-GTT (add `--no-gtt` to the 14:30 SENSEX cron line) until a better rule is found, and
-  removing the 14:00 / 15:05 alert-only runs.
+- SENSEX: consider pausing its auto-GTT (add `--no-gtt` to the 14:30 SENSEX cron line) until a better rule is found. (The 14:00 / 15:05 alert-only runs are already removed.)
 
 ## Files
 
