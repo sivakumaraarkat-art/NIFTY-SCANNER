@@ -1,16 +1,14 @@
 """
 gtt_fill_sentinel.py
 ====================
-Automated Sentinel for GTT Buy Order Fills & OCO Exit Attachment.
-Monitors Zerodha positions on trading mornings. When a Buy GTT fills:
-1. Detects the new open position.
-2. Automatically attaches a two-leg OCO Exit GTT (Target 1 + Stop Loss).
-3. Dispatches a priority Telegram alert to notify the trader.
+Adds an exit GTT to new buys that came from THIS SYSTEM'S alerts, and leaves the trader's own buys alone.
 
-Target Profiles:
-- CONCORDBIO: Target ₹603.00 (+10%), SL ₹540.40 (-1.7%)
-- GALLANTT:   Target ₹592.00 (+10%), SL ₹516.90 (-4.2%)
-- Generic:    Target +10%, SL -3.5% below average price
+Since 21-Dec-2026 (a long-term ASHOKLEY buy had been given a -3.5% / +10% GTT):
+1. A new position is matched to a recent alert for that exact stock or option contract
+   (swing, weekly breakout, BTST, intraday options, Hero-Zero; see find_system_alert).
+2. Match    -> exit GTT with that alert's own stop and target, plus a Telegram message.
+3. No match -> no GTT. One Telegram message says so, so the trader can decide.
+4. MIS      -> never a GTT: Zerodha GTTs cannot close MIS, and an NRML sell could open a short.
 
 Usage:
     python src/scanners/gtt_fill_sentinel.py --test
@@ -54,11 +52,10 @@ HERO_ZERO_INDEX_OPTIONS = {
     "MIDCPNIFTY",
 }
 
-TARGET_PROFILES = {
-    "CONCORDBIO": {"target": 603.00, "sl": 540.40},
-    "GALLANTT":   {"target": 592.00, "sl": 516.90},
-    "VTL":        {"target": 581.20, "sl": 515.80},
-}
+LOG_DIR = ROOT / "logs"
+SWING_FILE = ROOT / "database" / "active_swing_trades.json"
+# how many calendar days after the alert a buy still counts as that trade
+ALERT_VALID_DAYS = {"Swing": 7, "Weekly breakout": 7, "BTST": 4, "Intraday options": 0, "Hero-Zero": 0}
 
 
 # Index option symbols look like NIFTY26D2225750CE / SENSEX26DEC84000PE: the index name, then the
@@ -99,6 +96,111 @@ def hero_zero_exit_levels(avg: float):
     target = _tick_up(avg * 2.0)
     t2 = _tick_up(avg * 4.0)
     return round(sl, 2), round(sl_limit, 2), round(target, 2), round(t2, 2)
+
+
+# ─── MATCHING A BUY TO A SYSTEM ALERT ───
+def _read_json(path):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except Exception as e:
+        print(f"⚠️ Could not read {Path(path).name}: {type(e).__name__}")
+        return {}
+
+
+def _recent_logs(prefix, days, today):
+    """Files named <prefix>YYYYMMDD... dated within the last `days` days, today included."""
+    for back in range(days + 1):
+        yield from sorted(LOG_DIR.glob(f"{prefix}{today - datetime.timedelta(days=back):%Y%m%d}*.json"))
+
+
+def _alert(source, when, entry, sl, target):
+    try:
+        entry, target = float(entry), float(target)
+        sl = float(sl) if sl is not None else None
+    except (TypeError, ValueError):
+        return None
+    if entry <= 0 or target <= entry or (sl is not None and not 0 < sl < entry):
+        return None
+    return {"source": source, "when": str(when)[:19], "entry": entry, "sl": sl, "target": target}
+
+
+def find_system_alert(sym, now=None):
+    """Newest recent alert of this system for exactly this symbol, or None (= the trader's own buy)."""
+    now = now or datetime.datetime.now()
+    today, sym, found = now.date(), str(sym).upper(), []
+
+    for t in _read_json(SWING_FILE).get("active_trades", []) if SWING_FILE.exists() else []:
+        if str(t.get("symbol", "")).upper() != sym or t.get("status") != "OPEN":
+            continue
+        try:
+            age = (today - datetime.date.fromisoformat(str(t.get("entry_date")))).days
+        except ValueError:
+            continue
+        if 0 <= age <= ALERT_VALID_DAYS["Swing"]:
+            found.append(_alert("Swing", f"{t['entry_date']}T{t.get('entry_time') or '00:00:00'}",
+                                t.get("entry_price"), t.get("stop_loss"), t.get("target_1")))
+
+    for path in _recent_logs("weekly_breakout_alerts_", ALERT_VALID_DAYS["Weekly breakout"], today):
+        data = _read_json(path)
+        for c in data.get("candidates", []):
+            if str(c.get("symbol", "")).upper() == sym:
+                found.append(_alert("Weekly breakout", data.get("sent_at", ""), c.get("ltp"), c.get("sl"), c.get("t10")))
+
+    for path in _recent_logs("btst_alert_batch_", ALERT_VALID_DAYS["BTST"], today):
+        data = _read_json(path)
+        sent = {k.split(":")[-1] for k, v in (data.get("telegram_delivery") or {}).items() if v == "sent"}
+        for c in data.get("selected_candidates", []):
+            if str(c.get("option_symbol", "")).upper() == sym and sym in sent:
+                found.append(_alert("BTST", data.get("created_at", ""), c.get("entry_price"),
+                                    c.get("powerful_sl"), c.get("target_1")))
+
+    target_key = "t1" if rules.INTRADAY_EXIT_TARGET == "T1" else "t2"
+    for path in _recent_logs("intraday_scan_powerful_sl_", ALERT_VALID_DAYS["Intraday options"], today):
+        data = _read_json(path)
+        for c in data.get("candidates", []):
+            if str(c.get("option_symbol", "")).upper() == sym:
+                found.append(_alert("Intraday options", (data.get("execution") or {}).get("timestamp", ""),
+                                    c.get("entry_price"), c.get("powerful_sl"), c.get(target_key)))
+
+    if is_hero_zero_option(sym):
+        for index in ("nifty", "sensex"):
+            for path in _recent_logs(f"{index}_hero_zero_", ALERT_VALID_DAYS["Hero-Zero"], today):
+                data = _read_json(path)
+                stamp = path.stem.split("_")[-1]                        # ..._HHMMSS
+                when = data.get("scan_time") or f"{today}T{stamp[:2]}:{stamp[2:4]}:{stamp[4:6]}"
+                for c in data.get("candidates", []):
+                    if str(c.get("option_symbol", "")).upper() == sym and c.get("is_tradable") is not False:
+                        # levels come from the fill (hero_zero_exit_levels / 2x), not from the scan price
+                        found.append({"source": "Hero-Zero", "when": str(when)[:19], "entry": None, "sl": None, "target": None})
+
+    found = [a for a in found if a]
+    return max(found, key=lambda a: a["when"]) if found else None
+
+
+def alert_exit_levels(alert, avg, is_option):
+    """(stop, stop limit, target) for a swing / breakout / BTST / intraday fill.
+
+    The alert's own prices when they still bracket the fill; otherwise the same percentages from the fill."""
+    sl, target = alert["sl"], alert["target"]
+    if sl is None:
+        return None
+    if not (sl < avg * 0.995 and target > avg * 1.005):
+        sl, target = avg * sl / alert["entry"], avg * target / alert["entry"]
+    if is_option:
+        sl, target = _tick_down(sl), _tick_down(target)
+        sl_limit = _tick_down(sl - max(0.50, sl * 0.03))
+    else:
+        sl, target = round(sl, 1), round(target, 1)
+        sl_limit = max(0.05, sl - 0.50)
+    return round(sl, 2), round(sl_limit, 2), round(target, 2)
+
+
+def same_position(record, avg, today):
+    """True when a saved record is about this position: made today, or the same average price carried over.
+    An older trade in the same symbol no longer blocks protection of a new one."""
+    if not record:
+        return False
+    return str(record.get("timestamp", ""))[:10] == today.isoformat() or abs(float(record.get("avg_price") or 0) - avg) < 0.005
 
 
 def get_kite_client():
@@ -180,14 +282,22 @@ def render_target_attached(sym, exchange, qty, avg, product, target, t2, gid):
         ui.footer())
 
 
-def render_oco_attached(sym, exchange, qty, avg, product, sl, target, t2, gid, hero_zero):
+def render_not_protected(sym, exchange, qty, avg, product, reason):
+    return ui.join(
+        ui.header("ℹ️", f"No GTT added · {ui.short_contract(sym)}", f"{qty} @ ₹{avg:,.2f} · {product} · {exchange}"),
+        ui.RULE,
+        ui.note(reason),
+        ui.footer())
+
+
+def render_oco_attached(sym, exchange, qty, avg, product, sl, target, t2, gid, hero_zero, source=""):
     levels = ui.ladder(avg, sl, [("Target", target), ("Watch 4×", t2 if hero_zero else None)], buy_label="FILLED")
     return ui.join(
         ui.header("🛡️", f"Filled & protected · {ui.short_contract(sym)}",
                   f"{qty} @ ₹{avg:,.2f} · {product} · {exchange}"),
         ui.RULE,
         levels,
-        ui.kv([("OCO GTT", f"#{gid}"), ("Loss at stop", ui.rupees((avg - sl) * qty, 0))]),
+        ui.kv(([("From alert", source)] if source else []) + [("OCO GTT", f"#{gid}"), ("Loss at stop", ui.rupees((avg - sl) * qty, 0))]),
         ui.note("Stop and target sit on Zerodha as one OCO GTT: whichever hits first cancels the other."
                 + (" The 4× level is only tracked, not an order." if hero_zero else "")),
         ui.footer())
@@ -216,6 +326,16 @@ def render_oco_failed(sym, qty, avg, sl, target, error):
 def check_and_attach_oco(kite, verbose=False, hero_zero_only=False):
     state = load_state()
     attached = state.get("attached_ocos", {})
+    noticed = state.setdefault("own_buys_noticed", {})
+    now = datetime.datetime.now()
+
+    def notice_once(sym, exchange, qty, avg, product, reason):
+        if same_position(noticed.get(sym), avg, now.date()):
+            return
+        print(f"\nℹ️ NO GTT for {sym} ({qty} @ ₹{avg:.2f}, {product}): {reason}")
+        noticed[sym] = {"avg_price": avg, "qty": qty, "timestamp": now.isoformat()}
+        save_state(state)
+        send_telegram(render_not_protected(sym, exchange, qty, avg, product, reason))
 
     try:
         positions = kite.positions().get("net", [])
@@ -262,33 +382,38 @@ def check_and_attach_oco(kite, verbose=False, hero_zero_only=False):
         if hero_zero_only and not is_hero_zero_option(sym):
             continue
 
-        # GTT orders require NRML or CNC product type (MIS is not supported by Zerodha GTT)
-        product = "NRML" if product == "MIS" else product
-
-        # Check if already protected
-        if sym in active_symbols_with_oco or sym in attached:
+        # Check if already handled (a GTT the trader deleted is not put back)
+        if sym in active_symbols_with_oco or same_position(attached.get(sym), avg_price, now.date()):
             if verbose:
-                print(f"✓ {sym} ({qty} sh) is already protected by OCO GTT.")
+                print(f"✓ {sym} ({qty} sh) already handled.")
             continue
 
-        # Check if this is a monitored target
-        profile = TARGET_PROFILES.get(sym)
-        is_hero_zero = is_hero_zero_option(sym)
+        alert = find_system_alert(sym, now)
+        if alert is None:
+            notice_once(sym, exchange, qty, avg_price, product,
+                        "Your own buy: no recent system alert matches it, so nothing will sell it automatically. "
+                        "Add a stop in Kite if this is a short-term trade.")
+            continue
+        if product not in ("CNC", "NRML"):
+            notice_once(sym, exchange, qty, avg_price, product,
+                        f"Matches a {alert['source']} alert, but Zerodha GTTs cannot protect {product} positions. "
+                        "Place the stop by hand in Kite.")
+            continue
+
+        source = alert["source"]
+        is_hero_zero = source == "Hero-Zero"
         t2 = None
-        if profile:
-            target = profile["target"]
-            sl = profile["sl"]
-            sl_limit = round(max(0.05, sl - 0.50), 2)
-        elif is_hero_zero:
+        if is_hero_zero:
             sl, sl_limit, target, t2 = hero_zero_exit_levels(avg_price)
         else:
-            # Default fallback: 10% target, 3.5% SL
-            target = round(avg_price * 1.10, 1)
-            sl = round(avg_price * 0.965, 1)
-            sl_limit = round(max(0.05, sl - 0.50), 2)
+            levels = alert_exit_levels(alert, avg_price, exchange in ("NFO", "BFO"))
+            if levels is None:
+                notice_once(sym, exchange, qty, avg_price, product, f"The {source} alert has no stop price. Place the stop by hand in Kite.")
+                continue
+            sl, sl_limit, target = levels
 
-        print(f"\n🚨 NEW FILL DETECTED: {sym} (Qty: {qty} @ ₹{avg_price:.2f})")
-        no_stop = is_hero_zero and not profile and not rules.hero_zero_uses_stop(hero_zero_index(sym))
+        print(f"\n🚨 NEW {source.upper()} FILL: {sym} (Qty: {qty} @ ₹{avg_price:.2f})")
+        no_stop = is_hero_zero and not rules.hero_zero_uses_stop(hero_zero_index(sym))
         if no_stop:
             print(f"   🏛️ HERO ZERO MODE (no stop): T1 ₹{target:.2f} (2x, sell all) | T2 ₹{t2:.2f} (4x, tracked)")
             try:
@@ -352,13 +477,14 @@ def check_and_attach_oco(kite, verbose=False, hero_zero_only=False):
                 "target": target,
                 "sl": sl,
                 "t2": t2,
+                "source": source,
                 "timestamp": datetime.datetime.now().isoformat()
             }
             state["attached_ocos"] = attached
             save_state(state)
 
             # Send Telegram Alert
-            send_telegram(render_oco_attached(sym, exchange, qty, avg_price, product, sl, target, t2, gid, is_hero_zero))
+            send_telegram(render_oco_attached(sym, exchange, qty, avg_price, product, sl, target, t2, gid, is_hero_zero, source))
         except Exception as ex:
             print(f"❌ Failed to attach OCO GTT for {sym}: {ui._redact(ex)}")
             send_telegram(render_oco_failed(sym, qty, avg_price, sl, target, ex))

@@ -20,6 +20,7 @@ Usage:
 
 import sys
 import io
+import json
 import os
 import argparse
 import datetime
@@ -243,6 +244,16 @@ def send_telegram(message):
     return ok
 
 
+def save_alert(candidates, now=None):
+    """Record what was alerted, so gtt_fill_sentinel can tell a breakout buy from the trader's own buy."""
+    now = now or ui.now_ist()
+    path = Path(__file__).resolve().parents[2] / "logs" / f"weekly_breakout_alerts_{now:%Y%m%d}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    rows = [{k: float(c[k]) if k != "symbol" else c[k] for k in ("symbol", "ltp", "sl", "t10", "t15")} for c in candidates]
+    path.write_text(json.dumps({"sent_at": now.replace(tzinfo=None).isoformat(), "candidates": rows}, indent=2), encoding="utf-8")
+    return path
+
+
 def main():
     parser = argparse.ArgumentParser(description="Weekly 10%+ Breakout Scanner")
     parser.add_argument("--cron", action="store_true", help="Run via cron and send alert to Telegram")
@@ -270,7 +281,11 @@ def main():
         return
 
     if args.cron:
-        send_telegram(msg)
+        if send_telegram(msg):
+            try:
+                save_alert(candidates)
+            except Exception as e:
+                print(f"⚠️ Could not record the alert for the GTT sentinel: {e}")
     else:
         print("\n--- TELEGRAM ALERT PREVIEW ---")
         # Print without HTML tags for console

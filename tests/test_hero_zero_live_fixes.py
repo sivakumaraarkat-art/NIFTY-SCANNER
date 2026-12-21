@@ -11,6 +11,14 @@ import hero_zero_350pm_summary as summary  # noqa: E402
 from telegram_alerts import hero_zero_cards  # noqa: E402
 
 
+def _system_alert(monkeypatch, tmp_path, index, option_symbol):
+    """A Hero-Zero alert file from today: the sentinel only protects buys that match a system alert."""
+    monkeypatch.setattr(sentinel, "LOG_DIR", tmp_path)
+    monkeypatch.setattr(sentinel, "SWING_FILE", tmp_path / "none.json")
+    (tmp_path / f"{index}_hero_zero_{datetime.now():%Y%m%d}_143020.json").write_text(
+        json.dumps({"candidates": [{"option_symbol": option_symbol}]}), encoding="utf-8")
+
+
 # ── 1. stop level ────────────────────────────────────────────
 def test_stop_is_half_the_fill_on_the_tick():
     sl, sl_limit, t1, t2 = sentinel.hero_zero_exit_levels(12.75)
@@ -43,7 +51,8 @@ def test_hero_zero_mode_only_on_expiry_days():
     assert sentinel.expiry_indices_today(datetime(2026, 12, 23, 14, 40)) == []
 
 
-def test_hero_zero_mode_leaves_other_positions_alone():
+def test_hero_zero_mode_leaves_other_positions_alone(monkeypatch, tmp_path):
+    _system_alert(monkeypatch, tmp_path, "sensex", "SENSEX26D2484000PE")
     class Kite:
         TRANSACTION_TYPE_SELL, ORDER_TYPE_LIMIT, GTT_TYPE_OCO = "SELL", "LIMIT", "two-leg"
         placed = []
@@ -170,6 +179,7 @@ def _no_side_effects(monkeypatch, tmp_path):
 
 
 def test_nifty_fill_gets_a_target_only_gtt(monkeypatch, tmp_path):
+    _system_alert(monkeypatch, tmp_path, "nifty", "NIFTY26D2225900PE")
     sent = _no_side_effects(monkeypatch, tmp_path)
     kite = _GttKite([{"tradingsymbol": "NIFTY26D2225900PE", "quantity": 130, "product": "NRML", "exchange": "NFO",
                       "average_price": 30.0, "last_price": 30.5}])
@@ -182,6 +192,7 @@ def test_nifty_fill_gets_a_target_only_gtt(monkeypatch, tmp_path):
 
 
 def test_sensex_fill_keeps_its_oco_stop(monkeypatch, tmp_path):
+    _system_alert(monkeypatch, tmp_path, "sensex", "SENSEX26D2484000PE")
     _no_side_effects(monkeypatch, tmp_path)
     kite = _GttKite([{"tradingsymbol": "SENSEX26D2484000PE", "quantity": 80, "product": "NRML", "exchange": "BFO",
                       "average_price": 12.0, "last_price": 12.1}])
@@ -200,6 +211,8 @@ def test_existing_nifty_target_gtt_is_not_duplicated(monkeypatch, tmp_path):
 
 
 def test_stock_with_a_single_sell_gtt_still_gets_its_oco(monkeypatch, tmp_path):
+    monkeypatch.setattr(sentinel, "find_system_alert", lambda sym, now=None: {
+        "source": "Swing", "when": "2026-12-21T09:32:00", "entry": 560.0, "sl": 530.0, "target": 620.0})
     _no_side_effects(monkeypatch, tmp_path)
     manual = {"type": "single", "status": "active", "condition": {"tradingsymbol": "GALLANTT"},
               "orders": [{"transaction_type": "SELL", "quantity": 50, "price": 600.0}]}
