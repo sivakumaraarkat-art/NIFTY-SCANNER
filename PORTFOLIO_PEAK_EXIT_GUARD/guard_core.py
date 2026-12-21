@@ -12,8 +12,9 @@ What changed and why (review of 20-Dec-2026):
 """
 from __future__ import annotations
 
+import html
 import re
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 import numpy as np
@@ -140,7 +141,10 @@ JUNK_TITLE = re.compile(
     r"share price today|stock price today|price prediction|option chain|trader analysis|investor analysis|"
     r"seasonal returns|live quote|stock price & chart|stock price and chart|share price live|earnings date, reports|"
     r"dividend history|technical analysis today|stock price, news|quote, chart|price forecast|should you buy|"
-    r"share price news and|penny stocks under|best .{0,20}stocks (?:under|for)|\)\s*-\s*stock analysis", re.I)
+    r"share price news and|penny stocks under|best .{0,20}stocks (?:under|for)|\)\s*-\s*stock analysis|"
+    # quote pages, tip lists and Q&A columns (seen in the 21-Dec-2026 briefing)
+    r"share price\s*$|stocks? to (?:buy|sell|trade)|buy, sell or hold|top stocks|price targets?\b|investingpro|^tech query|"
+    r"corporate actions: latest", re.I)
 
 # Publishers seen re-dating months-old filings as new (20-Dec-2026 check: a Nov-2023 order, June toll data,
 # Q1 results and a 2-Dec CCI approval all came back as "last 24h").
@@ -160,6 +164,11 @@ def is_stale_headline(title: str, today: date) -> bool:
     for q, fy in re.findall(r"\bQ([1-4])\s*-?\s*FY\s*'?(\d{2})\b", t, re.I):
         if today > quarter_end(int(q), int(fy)) + timedelta(days=75):
             return True
+    # "Q2 results" with no year: old unless that quarter ended in the last 75 days or ends within 45 days
+    for q in re.findall(r"\bQ([1-4])\b(?!\s*-?\s*FY)", t, re.I):
+        month, day = {1: (6, 30), 2: (9, 30), 3: (12, 31), 4: (3, 31)}[int(q)]
+        if not any(-45 <= (today - date(today.year + dy, month, day)).days <= 75 for dy in (-1, 0, 1)):
+            return True
     for d, mon in re.findall(r"\b(\d{1,2})(?:st|nd|rd|th)?\s+(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\b", t, re.I) + \
             [(d, m) for m, d in re.findall(r"\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+(\d{1,2})\b", t, re.I)]:
         try:
@@ -178,7 +187,7 @@ def keep_headline(title: str, today: date) -> bool:
 
 RESULTS_SOON = re.compile(r"board meeting (?:on|tomorrow|scheduled)|to consider (?:quarterly |financial |unaudited )?results|"
                           r"results (?:tomorrow|on|date)|board to (?:meet|consider)|intimation of board meeting", re.I)
-NEG_WORDS = re.compile(r"\b(?:fraud|probe|raid|penalty|default|insolvency|nclt|downgrade|resigns?|breach|loss widens|"
+NEG_WORDS = re.compile(r"\b(?:disaster|tragedy|fatal|accident|fraud|probe|raid|penalty|default|insolvency|nclt|downgrade|resigns?|breach|loss widens|"
                        r"profit falls|plunges?|slumps?|tumbles?|sebi order|show cause)\b", re.I)
 
 
@@ -230,6 +239,126 @@ def company_query_name(symbol: str, name_map: Dict[str, str], kite_name: str = "
 # Telegram text
 # ──────────────────────────────────────────────────────────────
 RULE = "━" * 18
+IST = timezone(timedelta(hours=5, minutes=30))
+
+# tag that decides the section -> (icon, heading); most important first
+NEWS_SECTIONS = [
+    ("risk", "⚠️", "RISK — CHECK FIRST"),
+    ("results/board meeting", "📅", "RESULTS / BOARD MEETING"),
+    ("corporate action", "💰", "DIVIDEND / BONUS / SPLIT"),
+    (None, "📰", "OTHER COMPANY NEWS"),
+]
+MAX_NEWS_PER_STOCK = 2
+_SAME_STORY_SKIP = {"the", "and", "for", "with", "from", "this", "that", "its", "key", "details", "check", "new",
+                    "limited", "ltd", "nse", "bse", "2026", "2027", "dec", "december"}
+
+
+def clip(text: str, limit: int = 120) -> str:
+    """Shorten at a word boundary, never in the middle of a word."""
+    text = " ".join((text or "").split())
+    if len(text) <= limit:
+        return text
+    return text[:limit].rsplit(" ", 1)[0].rstrip(" ,;:-–—|") + "…"
+
+
+def clean_source(name: str) -> str:
+    """Some feeds give a web address as the publisher name."""
+    return re.sub(r"^(?:https?://)?(?:www\.)?", "", (name or "").strip()).rstrip("/")
+
+
+def repair_title(title: str, source: str) -> str:
+    """Economic Times titles reach Google News already cut at about 105 characters, often mid-word."""
+    if "economic times" in (source or "").lower() and len(title) >= 100 and title[-1] not in ".?!…":
+        return title.rsplit(" ", 1)[0].rstrip(" ,;:-–—|") + "…"
+    return title
+
+
+def _news_rank(tags: List[str]) -> int:
+    order = [key for key, _, _ in NEWS_SECTIONS]
+    return min([order.index(t) for t in tags if t in order] or [len(order)])
+
+
+def news_time(published: Optional[datetime], now: datetime) -> str:
+    """'Today, 21 Dec · 07:10' in IST; the date is always shown."""
+    if published is None:
+        return "date not given"
+    p, n = published.astimezone(IST), now.astimezone(IST)
+    days = (n.date() - p.date()).days
+    day = {0: "Today", 1: "Yesterday"}.get(days, p.strftime("%a"))
+    return f"{day}, {p.strftime('%d %b · %H:%M')}"
+
+
+def _story_words(title: str, name: str) -> set:
+    skip = _SAME_STORY_SKIP | set(re.findall(r"[a-z0-9]+", name.lower()))
+    return {w[:6] for w in re.findall(r"[a-z0-9]+", title.lower()) if len(w) > 2 and w not in skip}
+
+
+def pick_news(items: List[Dict[str, Any]], name: str = "", limit: int = MAX_NEWS_PER_STOCK) -> List[Dict[str, Any]]:
+    """Risk, then board meetings, then corporate actions, then the newest; the same story from several publishers is kept once."""
+    kept, seen = [], []
+    for it in sorted(items, key=lambda x: (_news_rank(x.get("tags", [])), x.get("age_h", 999))):
+        words = _story_words(it["title"], name)
+        if any(words and w and len(words & w) / min(len(words), len(w)) >= 0.5 for w in seen):
+            continue
+        seen.append(words)
+        kept.append(it)
+    return kept[:limit]
+
+
+def last_market_close(results: List[Dict[str, Any]], now: datetime) -> datetime:
+    """15:30 IST on the last completed trading day: from the holdings' daily candles (so holidays are
+    handled), else the previous weekday."""
+    today = now.astimezone(IST).date()
+    days = [r["last_session"] for r in results if r.get("last_session") and r["last_session"] < today]
+    if days:
+        day = max(days)
+    else:
+        day = today - timedelta(days=1)
+        while day.weekday() >= 5:
+            day -= timedelta(days=1)
+    return datetime(day.year, day.month, day.day, 15, 30, tzinfo=IST)
+
+
+def news_messages(results: List[Dict[str, Any]], now: Optional[datetime] = None, limit: int = 3800) -> List[str]:
+    """Portfolio news published since the last market close, grouped by importance. Holdings without fresh
+    news are skipped. Every headline carries its date, time (IST) and publisher."""
+    now = (now or datetime.now(IST)).astimezone(IST)
+    since = last_market_close(results, now)
+    groups: Dict[Any, List[str]] = {key: [] for key, _, _ in NEWS_SECTIONS}
+    total = 0
+    for r in results:
+        news = r.get("news") or {}
+        fresh = [it for it in news.get("items") or [] if it.get("published") and it["published"] >= since]
+        picked = pick_news(fresh, f"{news.get('query', '')} {r['symbol']}")
+        if not picked:
+            continue
+        total += 1
+        tags = {t for it in picked for t in it.get("tags", [])}
+        section = next(key for key, _, _ in NEWS_SECTIONS if key is None or key in tags)
+        # the story that put the stock in this section comes first
+        picked.sort(key=lambda it: section is not None and section not in it.get("tags", []))
+        block = [f"\n<b>{html.escape(r['symbol'], quote=False)}</b>"]
+        for it in picked:
+            src = f" · {html.escape(clip(it['source'], 30), quote=False)}" if it.get("source") else ""
+            block.append(f"▫️ {html.escape(clip(it['title']), quote=False)}\n"
+                         f"     🕒 <i>{news_time(it.get('published'), now)}{src}</i>")
+        groups[section].append("\n".join(block))
+
+    header = (f"📰 <b>PORTFOLIO NEWS</b>\n📅 {now.strftime('%a %d %b %Y · %H:%M')} IST\n"
+              f"▫️ <b>{total}</b> of {len(results)} holdings have fresh news\n"
+              f"▫️ Since market close, {since.strftime('%a %d %b · %H:%M')}\n{RULE}")
+    lines: List[str] = []
+    for key, icon, label in NEWS_SECTIONS:
+        blocks = groups[key]
+        if blocks:
+            # heading travels with its first stock so a split never leaves it alone at the bottom
+            lines.append(f"\n{icon} <b>{label}</b> · {len(blocks)}\n{blocks[0]}")
+            lines += blocks[1:]
+    if not total:
+        lines.append("\nNo fresh company headlines for your holdings since the last close.")
+    lines.append(f"\n{RULE}\n<i>🕒 = when the story was published (IST). Headlines are leads, not facts: "
+                 f"check the exchange filing.</i>")
+    return chunk_message(header, lines, limit)
 
 
 def summary_lines(results: List[Dict[str, Any]], skipped: List[str]) -> List[str]:

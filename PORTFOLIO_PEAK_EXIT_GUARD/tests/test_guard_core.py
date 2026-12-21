@@ -182,3 +182,124 @@ def test_chunking_keeps_every_line_under_limit():
 ])
 def test_headline_must_name_the_company(title, name, sym, want):
     assert gc.mentions_company(title, name, sym) is want
+
+
+# ── news message (21-Dec-2026: dates were missing, headlines cut mid-word) ──
+NOW = datetime(2026, 12, 21, 8, 45, tzinfo=gc.IST)
+
+
+def _item(title, hours_ago, source="Mint"):
+    return {"title": title, "age_h": hours_ago, "tags": gc.news_tags(title), "source": source,
+            "published": (NOW - timedelta(hours=hours_ago)).astimezone(gc.timezone.utc)}
+
+
+def _holding(sym, name, *items):
+    return {"symbol": sym, "news": {"items": list(items), "query": name}}
+
+
+@pytest.mark.parametrize("title", [
+    "Electrosteel Castings Share Price", "Suzlon Energy Share Price",
+    "Stock to buy today: GAIL (India) (₹189.75)",
+    "Stocks to buy under ₹100: Central Bank of India, Bajaj Housing Finance",
+    "Suzlon Energy: Consensus price targets signal up to 52% upside",
+    "InvestingPro called Cochin Shipyard’s 51% decline 30 months ago By Investing.com",
+    "Tech Query: Suzlon Energy, Aarti Drugs — What is the outlook?",
+    "Bajaj Housing Finance Corporate Actions: Latest Updates & Details",
+])
+def test_junk_seen_21_dec_is_dropped(title):
+    assert gc.keep_headline(title, date(2026, 12, 21)) is False
+
+
+def test_every_headline_has_date_time_and_source():
+    msg = "\n".join(gc.news_messages([
+        _holding("AAA", "Aaa Works", _item("Aaa Works opens Pune plant", 1), _item("Aaa Works hires finance chief", 20)),
+        _holding("BBB", "Bbb Steel", _item("Bbb Steel exports climb", 50, "Economic Times"))], NOW))
+    assert "Today, 21 Dec · 07:45 · Mint" in msg
+    assert "Yesterday, 20 Dec · 12:45 · Mint" in msg
+    assert "Sat, 19 Dec · 06:45 · Economic Times" in msg
+    assert msg.count("▫️ Aaa") + msg.count("▫️ Bbb") == msg.count("     🕒") == 3
+
+
+def test_utc_publish_time_is_shown_in_ist_date():
+    late = datetime(2026, 12, 20, 20, 0, tzinfo=gc.timezone.utc)      # 01:30 IST next day
+    assert gc.news_time(late, NOW) == "Today, 21 Dec · 01:30"
+
+
+def test_clip_never_cuts_a_word():
+    title = "Quant Mid Cap Fund exits Cochin Shipyard and Persistent Systems, adds Mahanadi Coalfields and 1 more in November"
+    out = gc.clip(title, 60)
+    assert len(out) <= 61 and out.endswith("…") and out[:-1].split()[-1] in title.replace(",", "").split()
+    assert gc.clip("short title") == "short title"
+
+
+def test_same_story_kept_once_and_max_two():
+    items = [_item("Alok Industries ALOKINDS: RTA Changed to KFinTech Dec 2026", 30),
+             _item("Alok Industries (NSE:ALOKINDS) Switches Share Transfer Agent to KFin Technologies: Key Details", 31),
+             _item("Alok Industries (NSE:ALOKINDS) Appoints KFinTech as New Share Transfer Agent: Key Details", 32),
+             _item("Alok Industries shuts Silvassa unit", 33), _item("Alok Industries wins textile order", 34)]
+    got = gc.pick_news(items, "Alok Industries ALOKINDS")
+    assert len(got) == 2
+    assert sum("Transfer Agent" in g["title"] for g in got) <= 1
+
+
+def test_sections_put_risk_then_events_first():
+    msg = "\n".join(gc.news_messages([
+        _holding("AAA", "Aaa Works", _item("Aaa Works opens Pune plant", 1)),
+        _holding("GAIL", "GAIL India", _item("GAIL dividend record date December 22", 5)),
+        _holding("IOC", "Indian Oil", _item("Indian Oil board to consider interim payout on 23 December", 6)),
+        _holding("COALINDIA", "Coal India", _item("Coal India faces probe after mine disaster", 9))], NOW))
+    pos = [msg.index(x) for x in ("RISK", "COALINDIA", "BOARD MEETING", "IOC", "DIVIDEND", "GAIL", "OTHER", "AAA")]
+    assert pos == sorted(pos)
+
+
+def test_long_news_is_split_without_losing_dates():
+    rs = [_holding(f"SYM{i}", f"Sym{i} Works", _item(f"Sym{i} opens plant number {i} & <more>", i)) for i in range(1, 60)]
+    msgs = gc.news_messages(rs, NOW, limit=1500)
+    assert len(msgs) > 1 and all(len(m) <= 1500 for m in msgs)
+    assert sum(m.count("     🕒") for m in msgs) == 59
+    assert "&lt;more&gt;" in msgs[0] and all(m.count("<b>") == m.count("</b>") for m in msgs)
+
+
+def test_no_news_still_sends_a_clear_message():
+    assert "No fresh company headlines" in gc.news_messages([_holding("AAA", "Aaa Works")], NOW)[0]
+
+
+def test_stock_without_news_since_last_close_is_skipped():
+    old = _item("Old Works opens plant", 70)                 # Fri 18 Dec 10:45, before the 15:30 close
+    msg = gc.news_messages([_holding("OLD", "Old Works", old),
+                            _holding("NEWCO", "Newco Works", _item("Newco Works opens plant", 60))], NOW)[0]
+    assert "NEWCO" in msg and "OLD" not in msg
+    assert "<b>1</b> of 2 holdings" in msg and "Fri 18 Dec · 15:30" in msg
+
+
+def test_last_close_uses_real_sessions_so_holidays_work():
+    monday = datetime(2026, 12, 28, 8, 45, tzinfo=gc.IST)     # Fri 25 Dec is a market holiday
+    assert gc.last_market_close([{"last_session": date(2026, 12, 24)}], monday).date() == date(2026, 12, 24)
+    assert gc.last_market_close([], monday).date() == date(2026, 12, 25)
+    tuesday = datetime(2026, 12, 22, 8, 45, tzinfo=gc.IST)
+    assert gc.last_market_close([{"last_session": date(2026, 12, 21)}], tuesday).isoformat() == "2026-12-21T15:30:00+05:30"
+
+
+@pytest.mark.parametrize("title,today,keep", [
+    ("ITC Hotels Q2 results: Profit rises 51% YoY to ₹201 crore", date(2026, 12, 21), False),   # re-posted 20-Dec
+    ("Q3 results preview: what to expect from Coal India", date(2026, 12, 21), True),
+    ("GAIL Q3 results: profit rises 12%", date(2027, 1, 28), True),
+    ("GAIL Q4 results: profit rises 12%", date(2027, 5, 20), True),
+    ("Buy, Sell Or Hold: SAIL, Suzlon, HDFC Life — Ask Profit", date(2026, 12, 21), False),
+])
+def test_quarter_without_year(title, today, keep):
+    assert gc.keep_headline(title, today) is keep
+
+
+def test_source_name_and_cut_title_repair():
+    assert gc.clean_source("https://www.engine.online/") == "engine.online"
+    assert gc.clean_source("NDTV Profit") == "NDTV Profit"
+    cut = "Indian Oil shares down 12% in a year: Check dividend yield and payout history ahead of December 23 board m"
+    assert gc.repair_title(cut, "The Economic Times").endswith("December 23 board…")
+    assert gc.repair_title(cut, "Mint") == cut
+
+
+def test_board_meeting_beats_newer_dividend_articles():
+    got = gc.pick_news([_item("Indian Oil dividend yield explained", 2), _item("Indian Oil payout record date trends", 3),
+                        _item("Indian Oil board to consider interim payout on 23 December", 40)], "Indian Oil IOC")
+    assert "board to consider" in got[0]["title"]

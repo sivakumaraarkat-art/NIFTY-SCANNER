@@ -99,16 +99,23 @@ PRE_MARKET_SUMMARY_TIME = "09:10"  # Send concise portfolio summary at 09:10 IST
 PRE_MARKET_SUMMARY_SENT_TODAY = False
 
 # ─── PRE-MARKET PORTFOLIO SUMMARY (CLEAN & CONCISE) ───
-def _send_text(targets: list[dict], text: str) -> None:
+def _send_text(targets: list[dict], text: str) -> int:
+    """Send to every target; returns how many Telegram accepted."""
+    ok = 0
     for target in targets or []:
         tok, cid = target.get("bot_token"), target.get("chat_id")
         if tok and cid:
             try:
-                requests.post(f"https://api.telegram.org/bot{tok}/sendMessage",
-                              json={"chat_id": cid, "text": text, "parse_mode": "HTML",
-                                    "disable_web_page_preview": True}, timeout=10)
+                resp = requests.post(f"https://api.telegram.org/bot{tok}/sendMessage",
+                                     json={"chat_id": cid, "text": text, "parse_mode": "HTML",
+                                           "disable_web_page_preview": True}, timeout=10)
+                if resp.status_code == 200:
+                    ok += 1
+                else:
+                    print(f"[TELEGRAM] rejected: HTTP {resp.status_code} {resp.text[:200]}")
             except Exception as e:
-                print(f"[TELEGRAM] send error: {e}")
+                print(f"[TELEGRAM] send error: {type(e).__name__}")   # the full text would contain the bot token
+    return ok
 
 
 def build_pre_market_summary(results: list[dict], skipped: list[str] | None = None) -> list[str]:
@@ -137,33 +144,17 @@ def send_pre_market_portfolio_summary(kite, results: list[dict], targets: list[d
     return len(msgs)
 
 
-def build_news_briefing(results: list[dict]) -> str:
-    items = [r for r in results if r.get("news", {}).get("items")]
-    tag_icon = {"results/board meeting": "📅", "corporate action": "💰", "risk": "⚠️"}
-    lines = ["📰 <b>PORTFOLIO NEWS</b>",
-             f"📅 {datetime.now().strftime('%a %d %b · %H:%M')} · {len(items)} of {len(results)} holdings",
-             gc.RULE]
-    for i, r in enumerate(items, 1):
-        lines.append(f"\n<b>{r['symbol']}</b>")
-        for it in r["news"]["items"][:3]:
-            icons = "".join(tag_icon.get(t, "") for t in it["tags"])
-            lines.append(f"{icons or '▫️'} {html.escape(it['title'][:140], quote=False)}")
-    if not items:
-        lines.append("\nNo fresh company headlines for your holdings.")
-    lines += ["", gc.RULE, "<i>Last 72h; old and quote pages removed. 📅 results/board meeting · 💰 dividend/bonus · "
-                           "⚠️ risk. Headlines are leads, not facts: check the exchange filing.</i>"]
-    return "\n".join(lines)
-
-
 def send_pre_market_news_briefing(results: list[dict], targets: list[dict] = None) -> int:
+    """Sends the news briefing; returns the number of messages Telegram accepted."""
     if not results:
         return 0
     if targets is None:
         _, _, _, _, targets = find_credentials()
-    text = build_news_briefing(results)
-    for m in gc.chunk_message(text.split("\n")[0], text.split("\n")[1:]):
-        _send_text(targets, m)
-    return len([r for r in results if r.get("news", {}).get("items")])
+    sent = 0
+    for m in gc.news_messages(results):
+        sent += _send_text(targets, m)
+        time.sleep(0.3)
+    return sent
 
 
 def load_alert_cooldown() -> dict:
@@ -257,7 +248,6 @@ def find_credentials() -> Tuple[Optional[str], Optional[str], Optional[str], Opt
         Path("../.credentials.json"),
         Path("D:/NiftyScanner/PORTFOLIO_PEAK_EXIT_GUARD/.credentials.json"),
         Path("/home/ubuntu/NiftyScanner/PORTFOLIO_PEAK_EXIT_GUARD/.credentials.json"),
-        Path("/home/ubuntu/NiftyScanner/nifty_v14_7/.credentials.json"),
         Path("/home/ubuntu/NiftyScanner/.credentials.json"),
         Path("D:/NiftyScanner/STOCK_SWING_V1_updated/.credentials.json"),
         Path("D:/NiftyScanner/.credentials.json"),
@@ -319,7 +309,6 @@ def find_credentials() -> Tuple[Optional[str], Optional[str], Optional[str], Opt
         Path(".kite_access_token"),
         Path("../.kite_access_token"),
         Path("/home/ubuntu/NiftyScanner/PORTFOLIO_PEAK_EXIT_GUARD/.kite_access_token"),
-        Path("/home/ubuntu/NiftyScanner/nifty_v14_7/.kite_access_token"),
         Path("/home/ubuntu/NiftyScanner/STOCK_SWING_V1_updated/.kite_access_token"),
         Path("D:/NiftyScanner/STOCK_SWING_V1_updated/.kite_access_token"),
         Path("D:/NiftyScanner/PORTFOLIO_PEAK_EXIT_GUARD/.kite_access_token"),
@@ -430,35 +419,40 @@ REGULATION_30_KEYWORDS = [
 ]
 
 def fetch_stock_news_and_earnings(symbol: str, query_name: str = "") -> dict:
-    """Company-name Google News search, last 72h. Drops stale and quote/prediction pages.
+    """Company-name Google News search, last 5 days (covers a long weekend; the briefing itself only shows
+    stories since the last market close). Drops stale and quote/prediction pages.
     Returns headlines with tags; never a buy/sell signal."""
     query_name = query_name or COMPANY_NAME_MAP.get(symbol, symbol)
-    url = ("https://news.google.com/rss/search?q=" + requests.utils.quote(f'"{query_name}" when:3d')
+    url = ("https://news.google.com/rss/search?q=" + requests.utils.quote(f'"{query_name}" when:5d')
            + "&hl=en-IN&gl=IN&ceid=IN:en")
     items, today = [], datetime.now().date()
     now_utc = datetime.now(timezone.utc)
     try:
         r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=8)
         if r.status_code == 200:
-            for it in ET.fromstring(r.content).findall(".//item")[:15]:
+            for it in ET.fromstring(r.content).findall(".//item")[:40]:
                 title = html.unescape(html.unescape((it.findtext("title") or "").rsplit(" - ", 1)[0].strip()))
                 src = it.find("source")
                 src_host = (src.get("url", "") if src is not None else "").split("//")[-1].split("/")[0].removeprefix("www.")
                 if src_host in gc.UNRELIABLE_DATE_SOURCES:
                     continue
+                src_name = gc.clean_source(src.text or "") if src is not None else ""
+                title = gc.repair_title(title, src_name)
                 pub = it.findtext("pubDate") or ""
                 try:
-                    age_h = (now_utc - email.utils.parsedate_to_datetime(pub)).total_seconds() / 3600
+                    published = email.utils.parsedate_to_datetime(pub)
+                    age_h = (now_utc - published).total_seconds() / 3600
                 except Exception:
                     continue
-                if age_h > 72 or not gc.keep_headline(title, today) or not gc.mentions_company(title, query_name, symbol):
+                if age_h > 120 or not gc.keep_headline(title, today) or not gc.mentions_company(title, query_name, symbol):
                     continue
                 if any(gc_key == title.lower() for gc_key in (x["title"].lower() for x in items)):
                     continue
-                items.append({"title": title, "age_h": round(age_h, 1), "tags": gc.news_tags(title)})
+                items.append({"title": title, "age_h": round(age_h, 1), "tags": gc.news_tags(title),
+                              "published": published, "source": src_name})
     except Exception as e:
         print(f"⚠️ News fetch failed for {symbol}: {e}")
-    results_soon = next((x["title"] for x in items if "results/board meeting" in x["tags"]), "")
+    results_soon = next((x["title"] for x in items if "results/board meeting" in x["tags"] and x["age_h"] <= 72), "")
     return {
         "headline": items[0]["title"] if items else "",
         "items": items,
@@ -520,6 +514,7 @@ def analyze_stock_full_decision(kite, symbol: str, token: int, holding_info: Opt
         "position_pct": round(held_qty * ltp / portfolio_value * 100, 1) if portfolio_value > 0 else 0.0,
         "decision_type": decision, "action_status": f"{icon} {label}", "recommendation": " ".join(notes),
         "what_if": wi, "news": news, "is_tomorrow_results": bool(news.get("results_soon")),
+        "last_session": max((d for d in (x["date"].date() for x in records) if d < to_date.date()), default=None),
         "drawdown_from_52w_high_pct": round((ind["high_52w"] - ltp) / ind["high_52w"] * 100, 1),
     }
 
@@ -853,10 +848,10 @@ def main():
 
     if args.pre_market_news:
         print("\n=== NEWS BRIEFING (Telegram text) ===")
-        print(build_news_briefing(results))
+        print("\n--- next message ---\n".join(gc.news_messages(results)))
         if args.send_telegram and not args.dry_run:
             sent = send_pre_market_news_briefing(results)
-            print(f"✅ Dispatched {sent} Pre-Market News cards to Telegram!")
+            print(f"{'✅' if sent else '❌'} Pre-market news: {sent} message(s) accepted by Telegram.")
 
     if args.pre_market_summary:
         print("\n=== PRE-MARKET SUMMARY (Telegram text) ===")
