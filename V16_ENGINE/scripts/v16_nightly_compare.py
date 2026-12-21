@@ -3,9 +3,16 @@ candidate rule sets, keep a running total, and send the comparison to Telegram.
 
 Paper/replay only: nothing here changes the live engine or its rules.
 
+The replay uses the engine's own capture (logs/replay/*.jsonl: NIFTY every 2 s, options
+every 4 s), so it sees what live saw. The current rules must reproduce the trades live
+really took; a day that does not is reported but kept out of the running total. Days
+without a capture fall back to the 30-second text log, are marked approximate and are
+not counted either.
+
     python v16_nightly_compare.py                 # today's session (cron, after the close)
     python v16_nightly_compare.py --day 20261218  # any recorded day
     python v16_nightly_compare.py --dry-run       # print instead of sending / saving
+    python v16_nightly_compare.py --no-telegram   # save the result without sending it
 """
 from __future__ import annotations
 
@@ -49,15 +56,35 @@ def charges(e: float, x: float, q: int) -> float:
     return float(engine.option_round_trip_charges(e, x, q))
 
 
-def replay_day(log: Path, overrides: dict) -> list[dict]:
-    import backtest_production_replay as bpr
-    from backtest_entry_filters import parse_log
+def apply_rules(overrides: dict):
+    """Live v16_rules parameters plus the variant's overrides."""
     import v16_rules
     importlib.reload(v16_rules)                      # back to the live parameters
     for key, value in overrides.items():
         if not hasattr(v16_rules, key):
             raise KeyError(f"v16_rules has no parameter {key}")
         setattr(v16_rules, key, value)
+
+
+def replay_capture_day(events: list[dict], overrides: dict) -> list[dict]:
+    """Exact replay of the recorded session; raises if a trade could not be closed."""
+    import v16_capture_replay as vcr
+    apply_rules(overrides)
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            result = vcr.replay_events(events, Path(tmp) / "r")
+    finally:
+        apply_rules({})
+    if result["unresolved"]:
+        raise RuntimeError(f"trade {result['unresolved']} still open at the end of the capture")
+    return result["trades"]
+
+
+def replay_day(log: Path, overrides: dict) -> list[dict]:
+    """Approximate replay from the 30-second text log (only when no capture exists)."""
+    import backtest_production_replay as bpr
+    from backtest_entry_filters import parse_log
+    apply_rules(overrides)
     snaps, _, _ = parse_log(log)
     trades = []
     for day in sorted({s["time"].date() for s in snaps}):
@@ -69,7 +96,7 @@ def replay_day(log: Path, overrides: dict) -> list[dict]:
         f = out / "trades.csv"
         if f.exists():
             trades += list(csv.DictReader(f.open()))
-    importlib.reload(v16_rules)
+    apply_rules({})
     return trades
 
 
@@ -91,7 +118,8 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--day", help="YYYYMMDD (default: today IST)")
     ap.add_argument("--dry-run", action="store_true")
-    ap.add_argument("--log", help="testing: replay this log file instead of today's V16 log")
+    ap.add_argument("--no-telegram", action="store_true", help="save, but do not send")
+    ap.add_argument("--log", help="testing: replay this text log instead of the capture")
     args = ap.parse_args()
     day = args.day or datetime.now(IST).strftime("%Y%m%d")
     log = Path(args.log) if args.log else LOG_DIR / f"stage10_output_{day}.log"
@@ -99,11 +127,25 @@ def main() -> int:
         print(f"{day}: no full V16 session log ({log.name}); nothing to compare")
         return 0
     qty = lot_qty()
-    today = {name: summarise(replay_day(log, ov), qty) for name, ov in VARIANTS.items()}
+    import v16_capture_replay as vcr
+    captures = [] if args.log else vcr.find_captures(LOG_DIR / "replay", day)
+    live = vcr.live_trades(STAGE / "csv" / f"stage10_paper_trades_{day}.csv")
+    if captures:
+        events, quality = vcr.load_events(captures)
+        runs = {name: replay_capture_day(events, ov) for name, ov in VARIANTS.items()}
+        problem = ("no live trade file to check against" if live is None
+                   else vcr.mismatch(live, runs["current"]))
+        if problem and quality["files"] > 1:
+            problem += f" (engine restarted, {quality['files']} captures)"
+    else:
+        runs = {name: replay_day(log, ov) for name, ov in VARIANTS.items()}
+        problem = "no tick capture; approximate replay from the 30-second log"
+    today = {name: summarise(trades, qty) for name, trades in runs.items()}
 
     history = [r for r in load_history() if r["day"] != day]
-    for name, s in today.items():
-        history.append({"day": day, "variant": name, "qty": qty, **s})
+    if problem is None:
+        for name, s in today.items():
+            history.append({"day": day, "variant": name, "qty": qty, **s})
     if not args.dry_run:
         HISTORY.parent.mkdir(parents=True, exist_ok=True)
         with HISTORY.open("w", newline="") as fh:
@@ -117,11 +159,18 @@ def main() -> int:
     lines = [f"📊 <b>V16 nightly rule comparison</b> — {datetime.strptime(day, '%Y%m%d'):%d %b %Y}",
              f"Replay of today's session, qty {qty}, after charges. Paper only.", "",
              "<b>Today</b>"]
+    if live is not None:
+        s = summarise(live, qty)
+        lines.append(f"• Live engine: <code>{s['trades']}</code> trades, "
+                     f"<code>₹{s['net']:+,.0f}</code>")
     for n in VARIANTS:
         s = today[n]
         lines.append(f"• {LABELS[n]}: <code>{s['trades']}</code> trades, "
                      f"<code>₹{s['net']:+,.0f}</code>")
-    lines += ["", f"<b>Running total</b> ({len(days)} session{'s' if len(days) != 1 else ''} since {datetime.strptime(days[0], '%Y%m%d'):%d %b %Y})"]
+    lines.append("✅ Replay matches the live trades." if problem is None
+                 else f"⚠️ Not counted: {problem}.")
+    since = f" since {datetime.strptime(days[0], '%Y%m%d'):%d %b %Y}" if days else ""
+    lines += ["", f"<b>Running total</b> ({len(days)} session{'s' if len(days) != 1 else ''}{since})"]
     best = max(total, key=total.get)
     for n in VARIANTS:
         mark = " ⭐" if n == best and total[n] > total["current"] else ""
@@ -129,6 +178,9 @@ def main() -> int:
     lines += ["", "<i>Live engine keeps the current rules. Decide on a switch only after 40+ sessions.</i>"]
     text = "\n".join(lines)
     if args.dry_run:
+        print(text)
+        return 0
+    if args.no_telegram:
         print(text)
         return 0
     from telegram_gui import get_telegram_gui
