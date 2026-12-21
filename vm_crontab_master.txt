@@ -27,16 +27,18 @@ CRON_TZ=Asia/Kolkata
 45 10-14 * * 1-5 cd /home/ubuntu/NiftyScanner/STOCK_SWING_V1_updated && PYTHONPATH=/home/ubuntu/NiftyScanner/venv/lib/python3.12/site-packages /usr/bin/python3 src/scanners/news_scanner_with_twitter.py --hours 12 >> /home/ubuntu/NiftyScanner/cron_logs/cron_news_intraday.log 2>&1
 
 # 8. Options Intraday Scan (Every 30 Minutes: 09:50 AM, then :20 and :50 from 10:00 to 14:50, Max 2 Trades per Scan, Min Score 90, Max 10 Trades/Day)
-50 09 * * 1-5 flock -w 300 /tmp/intraday_scan.lock bash -lc 'cd /home/ubuntu/NiftyScanner/STOCK_SWING_V1_updated && PYTHONPATH=/home/ubuntu/NiftyScanner/venv/lib/python3.12/site-packages /usr/bin/python3 src/scanners/run_options_intraday_scan_powerful_sl.py --use-news-candidates --min-score 90 --max-daily-trades 10 --max-trades-per-scan 2 >> /home/ubuntu/NiftyScanner/cron_logs/cron_intraday.log 2>&1'
-20,50 10-14 * * 1-5 flock -w 300 /tmp/intraday_scan.lock bash -lc 'cd /home/ubuntu/NiftyScanner/STOCK_SWING_V1_updated && PYTHONPATH=/home/ubuntu/NiftyScanner/venv/lib/python3.12/site-packages /usr/bin/python3 src/scanners/run_options_intraday_scan_powerful_sl.py --use-news-candidates --min-score 90 --max-daily-trades 10 --max-trades-per-scan 2 >> /home/ubuntu/NiftyScanner/cron_logs/cron_intraday.log 2>&1'
+# 20-Dec-2026: 09:50 scan disabled, entries start 10:00 (INTRADAY_ENTRY_START)
+# 50 09 * * 1-5 flock -w 300 /tmp/intraday_scan.lock bash -lc 'cd /home/ubuntu/NiftyScanner/STOCK_SWING_V1_updated && PYTHONPATH=/home/ubuntu/NiftyScanner/venv/lib/python3.12/site-packages /usr/bin/python3 src/scanners/run_options_intraday_scan_powerful_sl.py --use-news-candidates --min-score 90 --max-daily-trades 10 --max-trades-per-scan 2 >> /home/ubuntu/NiftyScanner/cron_logs/cron_intraday.log 2>&1'
+# 20-Dec-2026: scans only 10:20-12:50, entries stop at 13:00 (INTRADAY_ENTRY_CUTOFF)
+20,50 10-12 * * 1-5 flock -w 300 /tmp/intraday_scan.lock bash -lc 'cd /home/ubuntu/NiftyScanner/STOCK_SWING_V1_updated && PYTHONPATH=/home/ubuntu/NiftyScanner/venv/lib/python3.12/site-packages /usr/bin/python3 src/scanners/run_options_intraday_scan_powerful_sl.py --use-news-candidates --min-score 90 --max-daily-trades 10 --max-trades-per-scan 2 >> /home/ubuntu/NiftyScanner/cron_logs/cron_intraday.log 2>&1'
 
-# 8b. MCX Crude Oil Momentum Scan (10:00 AM, 05:30 PM, 07:30 PM, 09:00 PM IST)
+# 8b. MCX Crude Oil: 10:00 + 21:00 levels only; 17:30 + 19:30 one ATM card on strong signals (backtest 20-Dec-2026)
 # 10:30 PM dropped 20-Dec-2026: its side was wrong at the close 61% of the time (Oct-Dec replay, both contracts) and 5 of 8 calls last week
-00 10 * * 1-5 cd /home/ubuntu/NiftyScanner/STOCK_SWING_V1_updated && PYTHONPATH=/home/ubuntu/NiftyScanner/venv/lib/python3.12/site-packages /usr/bin/python3 src/scanners/crude_master_analyzer.py --telegram >> /home/ubuntu/NiftyScanner/cron_logs/cron_crude.log 2>&1
+00 10 * * 1-5 cd /home/ubuntu/NiftyScanner/STOCK_SWING_V1_updated && PYTHONPATH=/home/ubuntu/NiftyScanner/venv/lib/python3.12/site-packages /usr/bin/python3 src/scanners/crude_master_analyzer.py --telegram --levels-only >> /home/ubuntu/NiftyScanner/cron_logs/cron_crude.log 2>&1
 30 17,19 * * 1-5 cd /home/ubuntu/NiftyScanner/STOCK_SWING_V1_updated && PYTHONPATH=/home/ubuntu/NiftyScanner/venv/lib/python3.12/site-packages /usr/bin/python3 src/scanners/crude_master_analyzer.py --telegram >> /home/ubuntu/NiftyScanner/cron_logs/cron_crude.log 2>&1
-00 21 * * 1-5 cd /home/ubuntu/NiftyScanner/STOCK_SWING_V1_updated && PYTHONPATH=/home/ubuntu/NiftyScanner/venv/lib/python3.12/site-packages /usr/bin/python3 src/scanners/crude_master_analyzer.py --telegram >> /home/ubuntu/NiftyScanner/cron_logs/cron_crude.log 2>&1
+00 21 * * 1-5 cd /home/ubuntu/NiftyScanner/STOCK_SWING_V1_updated && PYTHONPATH=/home/ubuntu/NiftyScanner/venv/lib/python3.12/site-packages /usr/bin/python3 src/scanners/crude_master_analyzer.py --telegram --levels-only >> /home/ubuntu/NiftyScanner/cron_logs/cron_crude.log 2>&1
 
-# 8d. MCX Crude Oil session-close summary (00:00 IST Tue-Sat, after the 23:55 MCX close): levels only, no buy cards; skipped on MCX holidays
+# 8d. MCX Crude Oil day summary (00:00 IST Tue-Sat, after the 23:55 MCX close): each alert buy/exit time + result, next-session levels; skipped on MCX holidays
 00 00 * * 2-6 cd /home/ubuntu/NiftyScanner/STOCK_SWING_V1_updated && PYTHONPATH=/home/ubuntu/NiftyScanner/venv/lib/python3.12/site-packages /usr/bin/python3 src/scanners/crude_master_analyzer.py --close --telegram --save-json >> /home/ubuntu/NiftyScanner/cron_logs/cron_crude.log 2>&1
 
 # 8c. Intraday Trade Monitor & Target/SL Tracker (Every 2 min from 09:52 AM to 03:30 PM, plus 03:58 PM pre-summary)
@@ -48,8 +50,7 @@ CRON_TZ=Asia/Kolkata
 # 9. 11:45 AM (Mon-Fri): BTST Options & Index Next-Day P&L Summary Report
 45 11 * * 1-5 cd /home/ubuntu/NiftyScanner/STOCK_SWING_V1_updated && PYTHONPATH=/home/ubuntu/NiftyScanner/venv/lib/python3.12/site-packages /usr/bin/python3 src/scanners/daily_11am_btst_summary.py >> /home/ubuntu/NiftyScanner/cron_logs/cron_btst_11am_summary.log 2>&1
 
-# 10. 02:30 PM (Mon-Fri): Fresh News Catalyst Scanner (For BTST)
-30 14 * * 1-5 cd /home/ubuntu/NiftyScanner/STOCK_SWING_V1_updated && PYTHONPATH=/home/ubuntu/NiftyScanner/venv/lib/python3.12/site-packages /usr/bin/python3 src/scanners/news_scanner_with_twitter.py --hours 8 >> /home/ubuntu/NiftyScanner/cron_logs/cron_news_pm.log 2>&1
+# 10. (removed 20-Dec-2026) 02:30 PM BTST news run: BTST reads the newest news file, which the 14:45 run replaces
 
 # ==============================================================================
 # HERO-ZERO EXPIRY QUALITY SCANNERS & 3:50 PM SUMMARY (Delivered to @Nifty_stage10_paper_bot)
@@ -80,6 +81,8 @@ CRON_TZ=Asia/Kolkata
 # 14. 7-TO-10 DAY REPEATING STOCK SWING ENGINE (PORTFOLIO TELEGRAM BOT)
 # ==============================================================================
 32 09 * * 1 cd /home/ubuntu/NiftyScanner/STOCK_SWING_V1_updated && PYTHONPATH=/home/ubuntu/NiftyScanner/venv/lib/python3.12/site-packages /usr/bin/python3 run_swing_trade_system.py >> /home/ubuntu/NiftyScanner/cron_logs/cron_swing_scan.log 2>&1
+# Swing exits checked daily Mon-Thu 15:20 (stops, targets, 10-day limit caught the same day; Friday 15:15 does exits + weekly summary). Added 20-Dec-2026
+20 15 * * 1-4 cd /home/ubuntu/NiftyScanner/STOCK_SWING_V1_updated && PYTHONPATH=/home/ubuntu/NiftyScanner/venv/lib/python3.12/site-packages /usr/bin/python3 run_swing_trade_system.py --monitor-exits >> /home/ubuntu/NiftyScanner/cron_logs/cron_swing_exits_daily.log 2>&1
 15 15 * * 5 cd /home/ubuntu/NiftyScanner/STOCK_SWING_V1_updated && PYTHONPATH=/home/ubuntu/NiftyScanner/venv/lib/python3.12/site-packages /usr/bin/python3 run_swing_trade_system.py --close-and-audit >> /home/ubuntu/NiftyScanner/cron_logs/cron_swing_exit_audit.log 2>&1
 
 # ==============================================================================
@@ -109,3 +112,6 @@ CRON_TZ=Asia/Kolkata
 00 10-15 * * 1-5 /home/ubuntu/NiftyScanner/v16_stage_20261218/.venv/bin/python /home/ubuntu/NiftyScanner/v16_stage_20261218/scripts/v16_health_check.py >> /home/ubuntu/NiftyScanner/v16_stage_20261218/logs/health_check.log 2>&1
 # V16 nightly rule comparison (replay of the day, current vs candidates, Telegram) - added 2026-12-20
 20 16 * * 1-5 /home/ubuntu/NiftyScanner/v16_stage_20261218/.venv/bin/python /home/ubuntu/NiftyScanner/v16_stage_20261218/scripts/v16_nightly_compare.py >> /home/ubuntu/NiftyScanner/v16_stage_20261218/logs/nightly_compare.log 2>&1
+# 15. WEEKLY LOG ARCHIVE (Saturday 00:30 IST, after the 00:00 crude day summary): one folder per week in
+#     archives/weekly_logs/<week>/, one .7z per log type + INDEX.txt, kept 60 days (added 20-Dec-2026)
+30 00 * * 6 cd /home/ubuntu/NiftyScanner && PYTHONPATH=/home/ubuntu/NiftyScanner/venv/lib/python3.12/site-packages /usr/bin/python3 STOCK_SWING_V1_updated/tools/weekly_log_archive.py >> /home/ubuntu/NiftyScanner/cron_logs/cron_weekly_archive.log 2>&1
