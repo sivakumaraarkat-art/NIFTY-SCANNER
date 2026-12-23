@@ -22,6 +22,7 @@ SCORE_BULLISH_CANDLE = 15  # Recent bullish price action
 RSI_OVERSOLD_LEVEL = 40  # RSI below this indicates oversold
 RSI_RECOVERY_MIN = 45  # RSI must recover above this
 SMA50_RISING_PERIODS = 10  # SMA50 must be rising over last 10 days
+ATR_MULTIPLIER = 1.5  # Stop loss = entry - (1.5 × ATR), same as TECHNICAL SWING WATCH
 
 
 def detect_trend_pullback_setup(symbol: str, df: pd.DataFrame, settings) -> dict | None:
@@ -124,17 +125,14 @@ def detect_trend_pullback_setup(symbol: str, df: pd.DataFrame, settings) -> dict
         return None
 
     # =========================================================================
-    # Calculate Stop Loss (below SMA20 or recent low)
+    # Calculate Stop Loss (1.5x ATR below entry)
     # =========================================================================
     entry_price = float(latest.close)
     atr_value = float(latest.atr14)
 
-    # Stop loss: below SMA20 support or 1.5× ATR, whichever is closer
-    sma20_stop = float(latest.sma20) - (0.5 * atr_value)
-    atr_stop = entry_price - (1.5 * atr_value)
-
-    # Use the tighter stop (closer to entry)
-    raw_stop_loss = max(sma20_stop, atr_stop)
+    # Until 23-Dec-2026 this took the closer of 1.5x ATR and "just under SMA20". A pullback sits on SMA20, so the
+    # stop shrank to about 1% and the position grew to match (10-year test: tools/backtest_swing_stop).
+    raw_stop_loss = entry_price - (ATR_MULTIPLIER * atr_value)
 
     # Enforce risk boundaries (min 1%, max 10%)
     min_stop_loss = entry_price * 0.90
