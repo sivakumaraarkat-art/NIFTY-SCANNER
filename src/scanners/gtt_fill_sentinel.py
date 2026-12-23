@@ -9,6 +9,8 @@ Since 21-Dec-2026 (a long-term ASHOKLEY buy had been given a -3.5% / +10% GTT):
 2. Match    -> exit GTT with that alert's own stop and target, plus a Telegram message.
 3. No match -> no GTT. One Telegram message says so, so the trader can decide.
 4. MIS      -> never a GTT: Zerodha GTTs cannot close MIS, and an NRML sell could open a short.
+5. Hero-Zero position closed by hand -> the exit GTT this script placed is cancelled, because it could
+   otherwise sell contracts no longer held (a short). GTTs the trader placed are never touched.
 
 Usage:
     python src/scanners/gtt_fill_sentinel.py --test
@@ -323,6 +325,62 @@ def render_oco_failed(sym, qty, avg, sl, target, error):
         ui.footer())
 
 
+def render_exit_cancelled(sym, gid):
+    return ui.join(
+        ui.header("🧹", f"Sell GTT cancelled · {ui.short_contract(sym)}", "position is closed"),
+        ui.RULE,
+        ui.kv([("Cancelled GTT", f"#{gid}")]),
+        ui.note("You no longer hold this contract, so the automatic sell order was removed. It could have opened a short."),
+        ui.footer())
+
+
+def render_cancel_failed(sym, gid, error):
+    return ui.join(
+        ui.header("🚨", f"SELL GTT STILL ACTIVE · {ui.short_contract(sym)}", "position is closed"),
+        ui.RULE,
+        ui.kv([("GTT", f"#{gid}")]),
+        f"<code>{ui.esc(ui._redact(error))[:300]}</code>",
+        ui.banner("Delete this GTT by hand in Kite now: it could open a short."),
+        ui.footer())
+
+
+def cancel_orphaned_hero_zero_exits(kite, positions, gtts, state):
+    """Cancel this script's own Hero-Zero sell GTT once Kite shows that position closed.
+
+    The GTT must carry the trigger id saved when it was placed. A position missing from Kite's reply is
+    not proof of an exit (closed positions stay listed, with quantity 0, for the rest of the day)."""
+    attached = state.get("attached_ocos", {})
+    by_id = {str(g.get("id")): g for g in gtts}
+    for sym, rec in list(attached.items()):
+        # only Hero-Zero records carry a tracked 4x level (t2)
+        if not is_hero_zero_option(sym) or rec.get("t2") is None:
+            continue
+        gid = rec.get("trigger_id")
+        g = by_id.get(str(gid))
+        if not g or str(g.get("status", "")).lower() != "active" or (g.get("condition") or {}).get("tradingsymbol") != sym:
+            continue
+        orders = g.get("orders") or []
+        if not orders or any(str(o.get("transaction_type", "")).upper() != "SELL" for o in orders):
+            continue
+        product = orders[0].get("product")
+        held = [p.get("quantity") for p in positions if p.get("tradingsymbol") == sym and p.get("product") == product]
+        if not held or any(q is None or q > 0 for q in held):
+            continue
+        try:
+            kite.delete_gtt(gid)
+        except Exception as ex:
+            print(f"❌ Could not cancel leftover GTT #{gid} for {sym}: {ui._redact(ex)}")
+            if not rec.get("cancel_warned"):               # retried every run, reported once
+                rec["cancel_warned"] = True
+                save_state(state)
+                send_telegram(render_cancel_failed(sym, gid, ex))
+            continue
+        print(f"\n🧹 CANCELLED leftover GTT #{gid} for {sym}: the position is closed.")
+        del attached[sym]                                  # a new buy of the same contract gets a new exit GTT
+        save_state(state)
+        send_telegram(render_exit_cancelled(sym, gid))
+
+
 def check_and_attach_oco(kite, verbose=False, hero_zero_only=False):
     state = load_state()
     attached = state.get("attached_ocos", {})
@@ -350,6 +408,8 @@ def check_and_attach_oco(kite, verbose=False, hero_zero_only=False):
         if verbose:
             print(f"❌ Error fetching GTTs: {e}")
         return
+
+    cancel_orphaned_hero_zero_exits(kite, positions, gtts, state)
 
     active_symbols_with_oco = set()
     for g in gtts:
