@@ -105,7 +105,39 @@ class CaptureBroker:
         return out
 
 
-def replay_events(events: list[dict], output: Path, rules_version="v16", config_path=None) -> dict:
+def overextended_expiry(paper, minutes: float):
+    """Replay-only candidate: the overextended block ignores a spike extreme older than `minutes`.
+
+    Live keeps measuring from the first spike extreme until NIFTY retraces past it, which in a
+    one-way move can block entries for hours. Returns replacements for two methods of `paper`.
+    """
+    original_sample, original_select = paper.sample_spike_fast, paper._v148_select_entry_mode
+    seen = {"extreme": None, "at": None}
+
+    def sample(price, now=None, **kw):
+        result = original_sample(price, now, **kw)
+        if paper.pre_spike_extreme_price != seen["extreme"]:
+            seen.update(extreme=paper.pre_spike_extreme_price, at=now)
+        return result
+
+    def select(report, bias, nifty_ltp, spike_gate):
+        result = original_select(report, bias, nifty_ltp, spike_gate)
+        extreme = paper.pre_spike_extreme_price
+        if result[0] != "BLOCKED" or extreme is None or seen["at"] is None:
+            return result
+        age = (engine.datetime.now(engine.IST) - seen["at"]).total_seconds() / 60
+        if age < minutes:
+            return result
+        paper.pre_spike_extreme_price = None    # the breakout-extension limit still applies
+        try:
+            return original_select(report, bias, nifty_ltp, spike_gate)
+        finally:
+            paper.pre_spike_extreme_price = extreme
+    return {"sample_spike_fast": sample, "_v148_select_entry_mode": select}
+
+
+def replay_events(events: list[dict], output: Path, rules_version="v16", config_path=None,
+                  overextended_minutes=None) -> dict:
     """Run one session through the real engine; returns trades, decisions and the engine log."""
     if not events:
         raise ValueError("empty capture")
@@ -134,6 +166,9 @@ def replay_events(events: list[dict], output: Path, rules_version="v16", config_
             ["--config-path", str(config_path or bpr.ROOT / "production_config.json")]))
         paper = bpr.production_factory(args, output / "engine_events.csv", bpr.RecordingTelegram())
         paper.rules_version = engine.v16_rules.normalize_version(rules_version)
+        if overextended_minutes is not None:
+            for name, method in overextended_expiry(paper, overextended_minutes).items():
+                stack.enter_context(patch.object(paper, name, method))
         original_close = paper.close_active_position
 
         def close(price, reason, report=None):

@@ -59,6 +59,28 @@ class CaptureReplayTests(unittest.TestCase):
             clock.value = start + timedelta(seconds=vcr.MAX_QUOTE_AGE_SECONDS + 1)
             self.assertEqual(broker.ltp(["NFO:X", "NFO:Y"]), {})
 
+    def test_overextended_block_expires_only_after_the_limit(self):
+        start = vcr._ist("2026-12-21T04:00:00+00:00")
+
+        class Paper:
+            pre_spike_extreme_price = 25700.0
+
+            def sample_spike_fast(self, price, now=None, **kw):
+                return (False,)
+
+            def _v148_select_entry_mode(self, report, bias, ltp, gate):
+                return ("NORMAL" if self.pre_spike_extreme_price is None else "BLOCKED", "")
+        paper = Paper()
+        new = vcr.overextended_expiry(paper, 60)
+        new["sample_spike_fast"](25700.0, start)
+        select = lambda: new["_v148_select_entry_mode"]({}, "BEARISH", 25600.0, None)[0]
+        with patch.object(vcr.engine, "datetime", vcr.bpr.ReplayClock), \
+                patch.object(vcr.bpr.ReplayClock, "value", start + timedelta(minutes=59)):
+            self.assertEqual(select(), "BLOCKED")
+            vcr.bpr.ReplayClock.value = start + timedelta(minutes=60)
+            self.assertEqual(select(), "NORMAL")
+        self.assertEqual(paper.pre_spike_extreme_price, 25700.0)
+
     def test_mismatch(self):
         self.assertIsNone(vcr.mismatch([], []))
         self.assertIsNone(vcr.mismatch([TRADE], [dict(TRADE, strike="25650", exit=129.0)]))
@@ -109,6 +131,7 @@ class NightlyCheckTests(unittest.TestCase):
         self.assertEqual(rows, [])
         text, rows = self.run_main([TRADE], [TRADE], captures=())
         self.assertIn("approximate", text)
+        self.assertNotIn("Cand C (overextended block ends after 60 min): <code>1</code>", text)
         self.assertEqual(rows, [])
 
 

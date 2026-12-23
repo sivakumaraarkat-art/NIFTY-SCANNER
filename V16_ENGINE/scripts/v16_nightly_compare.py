@@ -33,15 +33,20 @@ LOG_DIR = STAGE / "logs"
 HISTORY = LOG_DIR / "compare" / "compare_history.csv"
 sys.path.insert(0, str(SCRIPTS))
 
+# Replay-only option (not a v16_rules parameter); it needs the 2-second capture.
+OVEREXTENDED = "OVEREXTENDED_BLOCK_MINUTES"
+
 # name -> v16_rules overrides. "current" must stay empty: it is the live rule set.
 VARIANTS = {
     "current": {},
     "cand_A_stop9": {"STAGNATION_MINUTES": 10 ** 6, "TRAIL_DISTANCE_R": 0.6, "TIER1_R": 1.3,
                      "TARGET_R": 3.0, "STRONG_TARGET_R": 3.4},
     "cand_B_stag30": {"STAGNATION_MINUTES": 30, "TRAIL_DISTANCE_R": 0.6},
+    "cand_C_over60": {OVEREXTENDED: 60},
 }
 LABELS = {"current": "Current V16", "cand_A_stop9": "Cand A (no stagnation, lock 1.3R, 3.4R target)",
-          "cand_B_stag30": "Cand B (30-min stagnation, 0.6R trail)"}
+          "cand_B_stag30": "Cand B (30-min stagnation, 0.6R trail)",
+          "cand_C_over60": "Cand C (overextended block ends after 60 min)"}
 
 
 def lot_qty() -> int:
@@ -69,10 +74,12 @@ def apply_rules(overrides: dict):
 def replay_capture_day(events: list[dict], overrides: dict) -> list[dict]:
     """Exact replay of the recorded session; raises if a trade could not be closed."""
     import v16_capture_replay as vcr
+    overrides = dict(overrides)
+    minutes = overrides.pop(OVEREXTENDED, None)
     apply_rules(overrides)
     try:
         with tempfile.TemporaryDirectory() as tmp:
-            result = vcr.replay_events(events, Path(tmp) / "r")
+            result = vcr.replay_events(events, Path(tmp) / "r", overextended_minutes=minutes)
     finally:
         apply_rules({})
     if result["unresolved"]:
@@ -138,7 +145,8 @@ def main() -> int:
         if problem and quality["files"] > 1:
             problem += f" (engine restarted, {quality['files']} captures)"
     else:
-        runs = {name: replay_day(log, ov) for name, ov in VARIANTS.items()}
+        runs = {name: replay_day(log, ov) for name, ov in VARIANTS.items()
+                if OVEREXTENDED not in ov}
         problem = "no tick capture; approximate replay from the 30-second log"
     today = {name: summarise(trades, qty) for name, trades in runs.items()}
 
@@ -163,7 +171,7 @@ def main() -> int:
         s = summarise(live, qty)
         lines.append(f"• Live engine: <code>{s['trades']}</code> trades, "
                      f"<code>₹{s['net']:+,.0f}</code>")
-    for n in VARIANTS:
+    for n in today:
         s = today[n]
         lines.append(f"• {LABELS[n]}: <code>{s['trades']}</code> trades, "
                      f"<code>₹{s['net']:+,.0f}</code>")
