@@ -100,7 +100,7 @@ CRON_TZ=Asia/Kolkata
 # Hero-Zero expiry afternoons: protect index-option fills within 2 minutes (no-op on non-expiry days;
 # only touches NIFTY/SENSEX/BANKNIFTY/FINNIFTY/MIDCPNIFTY options). Shares the lock above so OCOs are never doubled.
 30-58/2 14 * * 1-5 flock -w 50 /tmp/gtt_sentinel.lock bash -lc 'cd /home/ubuntu/NiftyScanner/STOCK_SWING_V1_updated && PYTHONPATH=/home/ubuntu/NiftyScanner/venv/lib/python3.12/site-packages /usr/bin/python3 src/scanners/gtt_fill_sentinel.py --cron --hero-zero-only >> /home/ubuntu/NiftyScanner/cron_logs/cron_gtt_sentinel_hero.log 2>&1'
-00-26/2 15 * * 1-5 flock -w 50 /tmp/gtt_sentinel.lock bash -lc 'cd /home/ubuntu/NiftyScanner/STOCK_SWING_V1_updated && PYTHONPATH=/home/ubuntu/NiftyScanner/venv/lib/python3.12/site-packages /usr/bin/python3 src/scanners/gtt_fill_sentinel.py --cron --hero-zero-only >> /home/ubuntu/NiftyScanner/cron_logs/cron_gtt_sentinel_hero.log 2>&1'
+00-28/2 15 * * 1-5 flock -w 50 /tmp/gtt_sentinel.lock bash -lc 'cd /home/ubuntu/NiftyScanner/STOCK_SWING_V1_updated && PYTHONPATH=/home/ubuntu/NiftyScanner/venv/lib/python3.12/site-packages /usr/bin/python3 src/scanners/gtt_fill_sentinel.py --cron --hero-zero-only >> /home/ubuntu/NiftyScanner/cron_logs/cron_gtt_sentinel_hero.log 2>&1'
 
 # ==============================================================================
 # 14d. WEEKEND BACKTEST ENGINE & SATURDAY TOKEN REFRESH (SATURDAY 10:00 AM)
