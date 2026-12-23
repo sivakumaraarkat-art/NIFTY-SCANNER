@@ -221,11 +221,13 @@ def resolve_sensex_hero_zero_candidates(
     verbose: bool = False,
     include_fallback_status: bool = False,
     atm_quote_log: Optional[List[Dict[str, Any]]] = None,
+    quote_errors: Optional[List[str]] = None,
 ) -> Union[List[Dict[str, Any]], tuple[List[Dict[str, Any]], bool]]:
     """Resolve BSE SENSEX Hero-Zero options, returning candidates by default.
 
     Pass a list as ``atm_quote_log`` to receive the near-the-money quotes seen by this scan
     (see ``atm_quote_rows``); ``main`` saves them for the backtest IV calibration.
+    Pass a list as ``quote_errors`` to learn which option quote requests failed.
 
     Set ``include_fallback_status`` for the internal ``(candidates, is_fallback)``
     result. Synthetic fallback candidates are marked non-tradable and are not
@@ -302,8 +304,10 @@ def resolve_sensex_hero_zero_candidates(
                 q_res = kite.quote(chunk)
                 if q_res:
                     quotes.update(q_res)
-            except Exception:
-                pass
+            except Exception as exc:  # noqa: BLE001 - scan the contracts that did load
+                print(f"⚠️ Quote request failed for {len(chunk)} contracts: {type(exc).__name__}")
+                if quote_errors is not None:
+                    quote_errors.append(type(exc).__name__)
 
         if atm_quote_log is not None:
             try:
@@ -557,13 +561,15 @@ def send_sensex_hero_zero_telegram_alert(
     min_prem: float = 8.0,
     max_prem: float = 15.0,
     capital_budget: float = 1500.0,
+    alert_only: bool = False,
 ) -> None:
     """Format and dispatch SENSEX Hero-Zero alert card using V14.7 TelegramGUI format."""
     if not candidates:
         print("⚠️ No Hero-Zero candidates qualified for dispatch.")
         return
 
-    _send_hero_zero_tg(hz_cards.render_scan("SENSEX", candidates, time_label, budget=capital_budget))
+    _send_hero_zero_tg(hz_cards.render_scan("SENSEX", candidates, time_label, budget=capital_budget,
+                                          alert_only=alert_only))
 
 
 def deploy_automated_sensex_gtt(kite: Any, candidate: Dict[str, Any]) -> Optional[int]:
@@ -688,6 +694,7 @@ def main() -> None:
 
     kite = get_kite_client()
     atm_rows: List[Dict[str, Any]] = []
+    quote_errors: List[str] = []
     candidates, is_fallback = resolve_sensex_hero_zero_candidates(
         kite,
         single_best=not args.both,
@@ -698,6 +705,7 @@ def main() -> None:
         verbose=args.verbose,
         include_fallback_status=True,
         atm_quote_log=atm_rows,
+        quote_errors=quote_errors,
     )
     if atm_rows:
         vix = None
@@ -711,6 +719,12 @@ def main() -> None:
 
     if not candidates:
         print("⚠️ No qualified Hero-Zero setups found.")
+        if not args.dry_run:
+            if quote_errors or not any(r["ltp"] > 0 for r in atm_rows):
+                _send_hero_zero_tg(hz_cards.render_scan_failed(
+                    "SENSEX", time_slot_label, "Kite did not return all the SENSEX option prices, so the scan is incomplete."))
+            else:
+                _send_hero_zero_tg(hz_cards.render_no_setup("SENSEX", time_slot_label, args.min_prem, args.max_prem))
         return
 
     gtt_id = None
@@ -727,7 +741,10 @@ def main() -> None:
             )
     elif is_fallback:
         print("⚠️ Synthetic fallback data only: Telegram alert and GTT suppressed; no tradable contract was resolved.")
+        _send_hero_zero_tg(hz_cards.render_scan_failed(
+            "SENSEX", time_slot_label, "Could not connect to Zerodha Kite, so no prices were checked."))
     else:
+        deploy_gtt = should_deploy_gtt(args)
         print(f"\nDispatches Top {len(candidates)} SENSEX scan matches to @Nifty_stage10_paper_bot...")
         send_sensex_hero_zero_telegram_alert(
             candidates,
@@ -735,9 +752,10 @@ def main() -> None:
             min_prem=args.min_prem,
             max_prem=args.max_prem,
             capital_budget=args.capital,
+            alert_only=not deploy_gtt,
         )
 
-        if should_deploy_gtt(args) and candidates:
+        if deploy_gtt:
             gtt_id = deploy_automated_sensex_gtt(kite, candidates[0])
             gtt_deployed = gtt_id is not None
         else:

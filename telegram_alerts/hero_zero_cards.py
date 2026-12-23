@@ -17,7 +17,7 @@ def _num(v) -> str:
 
 
 def render_scan(index: str, candidates: List[Dict[str, Any]], time_label: str,
-                budget: Optional[float] = None) -> str:
+                budget: Optional[float] = None, alert_only: bool = False) -> str:
     synthetic = any(c.get("is_tradable") is False or c.get("is_fallback") is True for c in candidates)
     n = len(candidates)
     head = ui.header("🔥", f"{index} Hero-Zero · expiry day",
@@ -49,7 +49,27 @@ def render_scan(index: str, candidates: List[Dict[str, Any]], time_label: str,
     closing = [ui.note("Lottery-style expiry trade: the premium can go to zero. Levels are illustrative; "
                        "check the live contract and liquidity first."),
                ui.footer("scan match, not advice")]
+    if alert_only and not synthetic:
+        closing.insert(0, ui.banner("ALERT ONLY: no order was placed. If you buy, use NRML, not MIS."))
     return ui.scan_message(head, cards, closing)
+
+
+def render_no_setup(index: str, time_label: str, min_prem: float, max_prem: float) -> str:
+    """The scan worked, but no contract passed the filters."""
+    return ui.join(ui.header("⚪", f"{index} Hero-Zero · no setup",
+                             f"{ui.now_ist().strftime('%a %d %b')} · {time_label}"),
+                   ui.RULE,
+                   ui.note(f"The scan ran normally. No option priced ₹{min_prem:g}–{max_prem:g} passed the volume and "
+                           "open-interest checks. No order was placed."),
+                   ui.footer())
+
+
+def render_scan_failed(index: str, time_label: str, reason: str) -> str:
+    """The scan could not see the market, so 'no setup' would be a false statement."""
+    return ui.join(ui.header("🚨", f"{index} Hero-Zero · scan problem",
+                             f"{ui.now_ist().strftime('%a %d %b')} · {time_label}"),
+                   ui.RULE, ui.note(reason),
+                   ui.note("This is not a 'no setup' result. No order was placed."), ui.footer())
 
 
 def render_gtt_placed(index: str, gtt_id, symbol: str, trigger: float, limit: float, qty: int, lots,
