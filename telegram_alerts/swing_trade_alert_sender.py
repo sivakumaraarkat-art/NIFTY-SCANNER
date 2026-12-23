@@ -186,7 +186,8 @@ def render_swing_card(i: int, c: dict) -> str:
         if tgt > entry:
             blocks.append(f"{icon} {name}   <b>{_px(tgt)}</b>  <i>{_pct(tgt, entry):+.1f}% · {when}</i>")
     blocks.append(f"💼 <b>{ui.plural(qty, 'share')}</b> · {ui.rupees(float(c.get('capital_required', entry * qty)), 0)}"
-                  f" · max loss {ui.rupees((entry - sl) * qty, 0)}")
+                  f" · max loss {ui.rupees((entry - sl) * qty, 0)}"
+                  + (" · <i>size capped</i>" if c.get("size_capped") else ""))
     reasons = [ui.plain(r) for r in c.get("friendly_reasons", [])[:2] if r]
     if reasons:
         blocks.append("💡 <i>" + ui.esc(" · ".join(reasons)) + "</i>")
@@ -208,23 +209,27 @@ def render_swing_card(i: int, c: dict) -> str:
     return "\n".join(blocks)
 
 
-def render_swing_scan(candidates: list[dict], settings, fii_dii_text: str = "") -> str:
+def render_swing_scan(candidates: list[dict], settings, fii_dii_text: str = "",
+                      notes: list[str] | None = None) -> str:
     top = candidates[:5]
     cap = float(settings.initial_capital)
     cap_txt = f"₹{cap / 100000:g}L" if cap >= 100000 else ui.rupees(cap, 0)
     head = ["🎯 <b>SWING PICKS</b>",
             f"<i>{ui.now_ist():%a %d %b} · {ui.plural(len(top), 'pick')} · {cap_txt} capital · "
-            f"{settings.risk_per_trade * 100:g}% risk each</i>"]
+            f"up to {settings.risk_per_trade * 100:g}% risk each</i>"]
     if fii_dii_text and fii_dii_text.strip():
         head.append(ui.note(ui.plain(ui.strip_html(fii_dii_text))))
+    head += [ui.note("ℹ️ " + n) for n in notes or []]
+    if not top:
+        head.append("No new picks today.")
     cards = [render_swing_card(i, c) for i, c in enumerate(top, 1)]
     return ui.scan_message("\n".join(head), cards,
                            [ui.note("📌 Half at 🎯, stop to entry +0.5%, rest rides to 🏁"),
                             ui.footer("signals only, not advice")])
 
 
-def send_swing_alerts(candidates: list[dict], settings) -> None:
-    if not candidates:
+def send_swing_alerts(candidates: list[dict], settings, notes: list[str] | None = None) -> None:
+    if not candidates and not notes:
         print("No candidates to alert.")
         return
     bot_token, chat_id = resolve_telegram_credentials(settings)
@@ -235,7 +240,7 @@ def send_swing_alerts(candidates: list[dict], settings) -> None:
         cand = dict(c)
         cand["friendly_reasons"] = [_make_friendly_reason(r) for r in c.get("reasons", [])]
         formatted.append(cand)
-    text = render_swing_scan(formatted, settings, fii_dii_text)
+    text = render_swing_scan(formatted, settings, fii_dii_text, notes)
     if not bot_token or not chat_id:
         print("\n" + "=" * 70 + "\nTELEGRAM ALERTS (Console Preview - No Bot Token Configured)\n" + "=" * 70)
         print(ui.strip_html(text))

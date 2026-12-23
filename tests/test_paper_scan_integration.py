@@ -22,6 +22,7 @@ def test_controlled_paper_scan_preserves_cap_segments_and_signal_only(
         minimum_candidate_score=80,
         initial_capital=100000,
         risk_per_trade=0.01,
+        max_total_exposure=1.0,
         telegram_bot_token="",
         telegram_chat_id="",
         signal_only=True,
@@ -103,7 +104,7 @@ def test_controlled_paper_scan_preserves_cap_segments_and_signal_only(
     monkeypatch.setattr(
         run_swing_trade_system,
         "rank_trade_candidates",
-        lambda candidates, settings: candidates,
+        lambda candidates, settings: [{**c, "capital_required": 20000} for c in candidates],
     )
     monkeypatch.setattr(
         run_swing_trade_system,
@@ -113,7 +114,7 @@ def test_controlled_paper_scan_preserves_cap_segments_and_signal_only(
     monkeypatch.setattr(
         run_swing_trade_system,
         "send_swing_alerts",
-        lambda candidates, settings: sent_candidates.extend(candidates),
+        lambda candidates, settings, notes: sent_candidates.extend(candidates),
     )
 
     result = run_swing_trade_system.main()

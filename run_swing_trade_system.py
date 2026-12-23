@@ -35,7 +35,8 @@ from swing_strategies.swing_setup_engine import generate_setup_candidates
 from trade_selection.swing_candidate_ranker import rank_trade_candidates
 from news_analysis.company_news_analyzer import enrich_candidates_with_news
 from telegram_alerts.swing_trade_alert_sender import send_swing_alerts
-from trade_selection.active_swing_trade_registry import register_swing_candidates
+from trade_selection.active_swing_trade_registry import load_active_trades, register_swing_candidates
+from trade_selection.swing_scan_limits import fit_to_capital, tighten_for_bearish_market
 from stock_universe.controlled_stock_universe import (
     parse_controlled_symbols,
     select_controlled_universe,
@@ -79,6 +80,7 @@ def main():
     # ------------------------------------------------------------------
     # STAGE 2.5: MARKET REGIME AUDIT (P1: NIFTY 50 Trend Alignment)
     # ------------------------------------------------------------------
+    notes = []
     try:
         nifty_quote = client.quote(["NSE:NIFTY 50"]).get("NSE:NIFTY 50", {})
         n_ltp = float(nifty_quote.get("last_price", 0.0))
@@ -90,7 +92,8 @@ def main():
             print(f"[2.5/9] Market Regime: NIFTY 50 is {regime} ({n_pct:+.2f}%).")
             if "BEARISH" in regime:
                 orig_score = settings.minimum_candidate_score
-                settings.minimum_candidate_score = max(orig_score, 88)
+                settings = tighten_for_bearish_market(settings)
+                notes.append(f"NIFTY is weak today, so only scores of {settings.minimum_candidate_score:g} or more pass")
                 print(f"       🛡️ Regime Guard: NIFTY in correction. Tightening swing qualification score ({orig_score} ➔ {settings.minimum_candidate_score}) to filter out correlated drawdowns.")
     except Exception as exc:
         print(f"[2.5/9] Market regime check notice: {exc}")
@@ -254,7 +257,12 @@ def main():
     # ------------------------------------------------------------------
     # STAGE 9: NOTIFICATIONS & ACTIVE 10-DAY SWING REGISTRY
     # ------------------------------------------------------------------
-    send_swing_alerts(ranked, settings)
+    limit = settings.initial_capital * settings.max_total_exposure
+    ranked, left_out = fit_to_capital(ranked, load_active_trades(), limit)
+    if left_out:
+        print(f"      Total money limit (Rs{limit:,.0f}): left out {', '.join(c['symbol'] for c in left_out)}")
+        notes.append(f"{len(left_out)} more left out: open trades already use the ₹{limit:,.0f} limit")
+    send_swing_alerts(ranked, settings, notes)
     if ranked:
         registered = register_swing_candidates(ranked, max_holding_days=10)
         print(f"      Registered {len(registered)} trade(s) for 7-10 day lifecycle tracking.")

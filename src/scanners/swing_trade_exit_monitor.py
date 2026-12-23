@@ -80,6 +80,7 @@ def get_live_quotes(kite, symbols: List[str]) -> Dict[str, Dict[str, float]]:
             close = float(ohlc.get("close", ltp))
             results[sym] = {
                 "ltp": ltp,
+                "open": float(ohlc.get("open") or 0.0),
                 "high": max(high, ltp),
                 "low": min(low, ltp) if low > 0 else ltp,
                 "close": close,
@@ -115,6 +116,10 @@ def evaluate_swing_exit(
     entry_date = trade.get("entry_date", "")
     elapsed_trading_days = calculate_trading_days_elapsed(entry_date)
 
+    # A stop order cannot sell at the stop when the day opens below it: it sells at the open (23-Dec-2026).
+    day_open = float(quote_data.get("open") or 0.0)
+    stop_fill = day_open if elapsed_trading_days > 0 and 0 < day_open < sl else sl
+
     # 1. Emergency Crash Shield Check
     if check_emergency_news:
         try:
@@ -143,10 +148,10 @@ def evaluate_swing_exit(
     # We trigger stop loss if current LTP <= sl, OR if low <= sl and price failed to recover above SL + 1.0%.
     if ltp <= sl:
         reason = "BREAK-EVEN STOP LOSS (+0.5%) 🛡️" if t1_already_booked else "STOP LOSS TRIGGERED 🛑"
-        return True, sl, reason
+        return True, stop_fill, reason
     elif elapsed_trading_days > 0 and low > 0 and low <= sl and ltp <= (sl * 1.01):
         reason = "BREAK-EVEN STOP LOSS (+0.5%) 🛡️" if t1_already_booked else "STOP LOSS TRIGGERED 🛑"
-        return True, sl, reason
+        return True, stop_fill, reason
 
     # 5. 10-Day Time Horizon Reached
     if elapsed_trading_days >= max_days:

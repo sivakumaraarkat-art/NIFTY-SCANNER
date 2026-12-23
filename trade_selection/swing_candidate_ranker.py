@@ -40,6 +40,11 @@ def rank_trade_candidates(candidates: list[dict], settings) -> list[dict]:
         if entry < min_price or entry > max_price:
             continue
 
+        max_fraction = getattr(settings, "max_position_fraction", 0.35)
+        if entry > settings.initial_capital * max_fraction:
+            print(f"Skipping {c.get('symbol')}: one share costs more than {max_fraction:.0%} of capital.")
+            continue
+
         cand = dict(c)
 
         # ---------------------------------------------------------------------
@@ -63,12 +68,14 @@ def rank_trade_candidates(candidates: list[dict], settings) -> list[dict]:
         # ---------------------------------------------------------------------
         # Position Sizing
         # ---------------------------------------------------------------------
-        pos_size = calculate_position_size(
+        sizing = dict(
             capital=settings.initial_capital,
             risk_fraction=settings.risk_per_trade,
             entry=entry,
             stop_loss=stop_loss,
         )
+        pos_size = calculate_position_size(**sizing, max_position_fraction=max_fraction)
+        cand["size_capped"] = pos_size < calculate_position_size(**sizing)
         cand["quantity"] = pos_size
         cand["capital_required"] = round(pos_size * entry, 2)
         cand["risk_amount"] = round(pos_size * risk, 2)

@@ -28,6 +28,22 @@ class Settings:
     maximum_stock_price: float
     portfolio_telegram_bot_token: str = ""
     portfolio_telegram_chat_id: str = ""
+    max_position_fraction: float = 0.35  # most of the capital one swing position may use
+    max_total_exposure: float = 1.0  # most of the capital all open swing trades together may use
+
+
+def _position_fraction() -> float:
+    value = float(os.getenv("MAX_POSITION_FRACTION", "0.35"))
+    if not 0 < value <= 1:
+        raise ValueError(f"MAX_POSITION_FRACTION must be above 0 and at most 1 (0.35 = 35%), got {value:g}")
+    return value
+
+
+def _total_exposure() -> float:
+    value = float(os.getenv("MAX_TOTAL_EXPOSURE", "1.0"))
+    if not 0 < value <= 10:
+        raise ValueError(f"MAX_TOTAL_EXPOSURE must be above 0 and at most 10 (1 = 100% of capital), got {value:g}")
+    return value
 
 
 def load_settings():
@@ -71,4 +87,6 @@ def load_settings():
         float(os.getenv("MAXIMUM_STOCK_PRICE", "999999")),
         portfolio_telegram_bot_token=os.getenv("PORTFOLIO_TELEGRAM_BOT_TOKEN", "").strip(),
         portfolio_telegram_chat_id=os.getenv("PORTFOLIO_TELEGRAM_CHAT_ID", "").strip(),
+        max_position_fraction=_position_fraction(),
+        max_total_exposure=_total_exposure(),
     )
