@@ -156,7 +156,13 @@ def days_to_expiry(expiry: date, now: Optional[datetime] = None) -> float:
 # ──────────────────────────────────────────────────────────────
 # 5. INTRADAY ENTRY RULES
 # ──────────────────────────────────────────────────────────────
-INTRADAY_ENTRY_CUTOFF = _env_time("INTRADAY_ENTRY_CUTOFF", "13:00")
+# 5 years of real option prices, 25-Dec-2026 (docs/backtest_intraday_options_real_prices_20261225.md): scans after 11:00
+# lost money, so only the 10:20 and 10:50 scans run. With a 4% stock move and the doubled T2 below: PF 0.90 -> 1.33.
+# Old values: cutoff 13:00, min move 0, T2 2.35R / 24%.
+INTRADAY_ENTRY_CUTOFF = _env_time("INTRADAY_ENTRY_CUTOFF", "11:00")
+INTRADAY_MIN_MOVE_PCT = _env_float("INTRADAY_MIN_MOVE_PCT", 4.0)
+INTRADAY_T2_R = _env_float("INTRADAY_T2_R", 4.70)
+INTRADAY_T2_MIN_GAIN_PCT = _env_float("INTRADAY_T2_MIN_GAIN_PCT", 48.0)
 # 1-year backtest 20-Dec-2026 (218 F&O stocks, Dec-2025..Dec-2026, modelled premiums; tuned on
 # Dec-Jul, checked on Aug-Dec): skipping the 09:50 scan lifted held-out net Rs76k -> Rs181k.
 INTRADAY_ENTRY_START = _env_time("INTRADAY_ENTRY_START", "10:00")
@@ -177,6 +183,24 @@ INTRADAY_MIN_PREMIUM = _env_float("INTRADAY_MIN_PREMIUM", 3.50)
 def intraday_entry_allowed(now_time: time_type, cutoff: time_type = INTRADAY_ENTRY_CUTOFF,
                            start: time_type = INTRADAY_ENTRY_START) -> bool:
     return start <= now_time < cutoff
+
+
+def intraday_targets(entry: float, risk: float) -> tuple[float, float]:
+    """T1 (shown only): 1.35R, at least +14%. T2 (the exit): INTRADAY_T2_R, at least INTRADAY_T2_MIN_GAIN_PCT."""
+    t1 = entry + max(risk * 1.35, entry * 0.14)
+    t2 = entry + max(risk * INTRADAY_T2_R, entry * INTRADAY_T2_MIN_GAIN_PCT / 100.0)
+    return round(t1, 2), round(t2, 2)
+
+
+def intraday_move_ok(direction: str, ltp: float, prev_close: float, min_pct: Optional[float] = None) -> bool:
+    """The stock must be up (BULLISH) or down (BEARISH) at least min_pct from yesterday's close. No price: not ok."""
+    need = INTRADAY_MIN_MOVE_PCT if min_pct is None else min_pct
+    if need <= 0:
+        return True
+    if not ltp or not prev_close or ltp <= 0 or prev_close <= 0:
+        return False
+    pct = (ltp - prev_close) / prev_close * 100.0
+    return (pct if "BULL" in str(direction).upper() else -pct) >= need
 
 
 def vwap_confirms(direction: str, ltp: float, vwap: float, enabled: Optional[bool] = None) -> bool:
@@ -354,6 +378,36 @@ def redact_secrets(text: Any) -> str:
 HERO_ZERO_NO_STOP_INDICES = frozenset(
     s.strip().upper() for s in os.getenv("HERO_ZERO_NO_STOP_INDICES", "NIFTY").split(",") if s.strip()
 )
+
+
+# NIFTY selling rule from 28-Dec-2026, on REAL option prices of 264 expiries (docs/backtest_hero_zero_btst_real_prices_20261225.md):
+# "2x or expiry" lost money (PF 0.91). Scan at 14:30; a trade below its buy price at 15:00 is sold,
+# everything else is sold at 15:20 (PF 1.25, not proven). The cron times must match these values.
+HERO_ZERO_CHECK_AT, HERO_ZERO_SELL_AT = "15:00", "15:20"
+# User's final choice 25-Dec-2026: 2 lots at 14:30 only, lose about Rs3,000 a day at most. After the fill
+# gtt_fill_sentinel.py places a stop/target GTT for these rupee amounts (tools/backtest_real_options/hz_final_3k.py). The clock sales stay.
+# To add a 15:00 trade: put "15:00": {"lots": n, "stop_rs": x} here and enable its cron line.
+HERO_ZERO_NIFTY_SLOTS = {"14:30": {"lots": 2, "stop_rs": 3000.0}}
+HERO_ZERO_TARGET_RS = _env_float("HERO_ZERO_TARGET_RS", 20000)
+
+
+def hero_zero_slot(scan_time) -> dict:
+    """{"lots", "stop_rs"} of the NIFTY Hero-Zero scan running at scan_time."""
+    late = scan_time.strftime("%H:%M") >= "14:55" and "15:00" in HERO_ZERO_NIFTY_SLOTS
+    return HERO_ZERO_NIFTY_SLOTS["15:00" if late else "14:30"]
+
+
+def hero_zero_exit_plan(scan_time) -> dict:
+    """{"check_at": "15:00" or None, "sell_at": "15:20", "stop_rs", "target_rs"} for a NIFTY Hero-Zero buy ordered at scan_time."""
+    return {"check_at": HERO_ZERO_CHECK_AT if scan_time.strftime("%H:%M") < "14:55" else None, "sell_at": HERO_ZERO_SELL_AT,
+            "stop_rs": hero_zero_slot(scan_time)["stop_rs"], "target_rs": HERO_ZERO_TARGET_RS}
+
+
+def hero_zero_exit_prices(plan: dict, buy_price: float, planned_qty: int) -> tuple:
+    """(stop price or None, target price) on the 0.05 tick. None: the whole premium is within the limit, so no stop is needed."""
+    stop = math.floor(round((buy_price - plan["stop_rs"] / planned_qty) / 0.05, 6)) * 0.05
+    target = math.ceil(round((buy_price + plan["target_rs"] / planned_qty) / 0.05, 6)) * 0.05
+    return (round(stop, 2) if stop >= 0.10 else None), round(target, 2)
 
 
 def hero_zero_uses_stop(index: str) -> bool:

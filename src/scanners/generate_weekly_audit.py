@@ -3,9 +3,9 @@ generate_weekly_audit.py
 ═════════════════════════════════════════════════════════════════
 Weekly Trade Audit & P&L Report Generator
   • Aggregates all Intraday & BTST Option trade signals from the past 7 days.
-  • Deduplicates recurring 30-minute scan entries.
-  • Auto-calculates Trade Start Time, Trade End Time, Actual Exit Price (₹),
-    Realized Actual P&L (₹), Return %, and Audit Status.
+  • Grades them with the live rules, after charges (same code as the Saturday backtest).
+  • BTST exits use the next trading day, holidays included; trades without a result are
+    listed as pending and never counted as wins.
   • Exports structured Weekly_Trade_Audit_YYYY-MM-DD.xlsx spreadsheet.
   • Uploads Excel workbook to Google Drive.
   • Dispatches Weekly P&L Summary + Excel document file to Telegram.
@@ -21,6 +21,8 @@ from datetime import datetime, timedelta
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+if str(ROOT / "src" / "scanners") not in sys.path:      # the scanners import each other by bare name
+    sys.path.append(str(ROOT / "src" / "scanners"))
 
 DIVIDER = "──────────────────────"
 
@@ -168,251 +170,139 @@ def format_contract_display(c: dict) -> str:
     return symbol
 
 
-def generate_weekly_audit_excel():
-    log_dir = Path("logs")
-    if not log_dir.exists():
-        print("No logs directory found.")
-        return
+NOT_YET = "PENDING (next session not traded yet)"
+NO_DATA = "NOT GRADED (no price data)"
 
+
+def next_trading_day(day):
+    from src.scanners.nse_holidays import load_nse_holidays
+    holidays = load_nse_holidays()
+    day += timedelta(days=1)
+    while day.weekday() >= 5 or day in holidays:
+        day += timedelta(days=1)
+    return day
+
+
+def _row(strategy, day, c, trade, status=None):
+    """One workbook line. `trade` is None while there is no result: P&L stays empty, never 0."""
+    c, t = c or {}, trade or {}
+    entry = float(t.get("entry_price") or c.get("entry_price") or c.get("ltp") or 0)
+    lots, lot_size = int(c.get("lots") or c.get("recommended_qty") or 1), int(c.get("lot_size") or 1)
+    return {
+        "Trade Date": day.isoformat(), "Entry Time": t.get("entry_time"), "Exit Time": t.get("exit_time"),
+        "Strategy": strategy, "Symbol": c.get("symbol") or t.get("symbol"),
+        "Contract": format_contract_display({**t, **c}), "Type": c.get("option_type") or t.get("option_type"),
+        "Strike": c.get("strike"), "Signal Entry (₹)": entry,
+        "Stop (₹)": c.get("stop_loss", c.get("powerful_sl", c.get("sl"))),
+        "Target 1 (₹)": c.get("t1"), "Target 2 (₹)": c.get("t2"), "Lots": lots, "Lot Size": lot_size,
+        "Capital Needed (₹)": round(float(t.get("capital_needed") or c.get("capital") or entry * lots * lot_size), 2),
+        "Actual Exit (₹)": t.get("exit_price"), "Gross P&L (₹)": t.get("gross_pnl"), "Charges (₹)": t.get("charges"),
+        "Net P&L (₹)": t.get("pnl"), "Return (%)": t.get("pnl_pct"),
+        "Audit Status": status or t.get("exit_reason"), "Score": c.get("score", t.get("score")),
+    }
+
+
+def _intraday_rows(engine, kite, day):
+    """Alerts sent that day, as closed by the live monitor; the ones it missed are replayed with the same rules."""
+    key = day.strftime("%Y%m%d")
+    signals = engine.load_signals(key)
+    if not signals:
+        return []
+    from src.scanners.intraday_trade_monitor import load_state, set_trade_pnl
+    done = {}
+    for t in load_state()["trades"].values():
+        if t.get("trade_date") == key and t.get("status") == "CLOSED" and t.get("close_price"):
+            t = dict(t)
+            set_trade_pnl(t, float(t["close_price"]))
+            done[t["option_symbol"]] = {
+                "entry_price": t["entry_price"], "exit_price": t["close_price"], "exit_reason": t.get("close_reason"),
+                "entry_time": str(t.get("signal_time"))[11:16], "exit_time": str(t.get("close_time"))[11:16],
+                "gross_pnl": round(t["pnl"], 2), "charges": t["charges"], "pnl": round(t["net_pnl"], 2),
+                "pnl_pct": round(t["pnl_pct"], 2)}
+    if kite is not None and any(s not in done for s in signals):
+        replay = {t["tradingsymbol"]: t for t in engine.simulate_intraday_day(kite, datetime.combine(day, datetime.min.time()))}
+        done = {**replay, **done}
+    return [_row("INTRADAY OPTIONS", day, c, done.get(s), None if s in done else NO_DATA) for s, c in signals.items()]
+
+
+def _btst_rows(engine, kite, instruments, day, today):
+    """The batch actually sent, graded with the live exits (stocks at the 09:15 open of the next trading day)."""
+    path = engine.SIGNAL_LOG_DIR / f"btst_alert_batch_{day:%Y%m%d}.json"
+    try:
+        sent = json.loads(path.read_text(encoding="utf-8")).get("selected_candidates", []) if path.exists() else []
+    except (OSError, ValueError):
+        return []
+    pending = next_trading_day(day) > today
+    done = {}
+    if sent and kite is not None and not pending:
+        done = {t["tradingsymbol"]: t for t in engine.simulate_btst_day(kite, instruments, datetime.combine(day, datetime.min.time()))}
+    return [_row("BTST OPTIONS", day, c, done.get(c.get("option_symbol")),
+                 None if c.get("option_symbol") in done else NOT_YET if pending else NO_DATA) for c in sent]
+
+
+def _hero_zero_rows(engine, day):
+    """Results already graded by the 15:50 Hero-Zero summary."""
+    from src.scanners import strategy_rules as rules
+    rows, seen = [], set()
+    for path in sorted(engine.SIGNAL_LOG_DIR.glob(f"hero_zero_summary_*{day:%Y%m%d}*.json")):
+        try:
+            evaluations = json.loads(path.read_text(encoding="utf-8")).get("evaluations", [])
+        except (OSError, ValueError):
+            continue
+        for e in evaluations:
+            ident = (e.get("option_symbol"), e.get("source"), e.get("alert_time"), e.get("fill_time"))
+            if ident in seen:
+                continue
+            seen.add(ident)
+            strategy = "HERO-ZERO " + ("(REAL TRADE)" if e.get("source") == "LIVE" else "(PAPER)")
+            if e.get("no_data") or e.get("pnl") is None:
+                rows.append(_row(strategy, day, e, None, NO_DATA))
+                continue
+            qty, entry, gross = int(e.get("total_shares") or 0), float(e["entry_price"]), float(e["pnl"])
+            exit_price = e.get("exit_price") or (round(max(entry + gross / qty, 0), 2) if qty else None)
+            charges = e.get("charges")
+            if charges is None:
+                charges = rules.option_round_trip_charges(entry, float(exit_price or 0), qty,
+                                                          rules.exchange_for_symbol(e.get("option_symbol", "")))
+            rows.append(_row(strategy, day, e, {
+                "entry_price": entry, "exit_price": exit_price, "entry_time": e.get("fill_time") or e.get("alert_time"),
+                "gross_pnl": gross, "charges": charges, "pnl": round(gross - charges, 2), "pnl_pct": e.get("pnl_pct"),
+                "exit_reason": e.get("outcome"), "capital_needed": e.get("capital")}))
+    return rows
+
+
+def collect_rows(kite, instruments, today):
+    """Alerts of the last 7 days. BTST counts in the week it is SOLD, so a batch held over a weekend or
+    holiday is graded once, in the next report, instead of never."""
+    from src.scanners import weekend_backtest_engine as engine
+    start, rows = today - timedelta(days=6), []
+    for back in range(14, -1, -1):
+        day = today - timedelta(days=back)
+        if day >= start:
+            rows += _intraday_rows(engine, kite, day) + _hero_zero_rows(engine, day)
+        if next_trading_day(day) >= start:
+            rows += _btst_rows(engine, kite, instruments, day, today)
+    return rows
+
+
+def summarize(rows):
+    graded = [r for r in rows if r["Net P&L (₹)"] is not None]
+    return {"signals": len(rows), "graded": len(graded), "ungraded": len(rows) - len(graded),
+            "wins": sum(r["Net P&L (₹)"] > 0 for r in graded), "net": sum(r["Net P&L (₹)"] for r in graded),
+            "capital": sum(r["Capital Needed (₹)"] for r in graded)}
+
+
+def generate_weekly_audit_excel():
     kite = get_kite_client()
     instruments = get_nfo_instruments(kite) if kite else []
-    token_map = {i["tradingsymbol"]: i["instrument_token"] for i in instruments}
-
-    # Load Intraday State as Ground Truth
-    intraday_state = {}
-    state_file = log_dir / "intraday_trade_state.json"
-    if state_file.exists():
-        try:
-            with open(state_file, "r", encoding="utf-8") as f:
-                s_data = json.load(f)
-                intraday_state = s_data.get("trades", {})
-        except Exception:
-            pass
-
-    all_signals = []
-    total_signals = 0
-    total_wins = 0
-    total_capital = 0.0
-    total_pnl = 0.0
-    seen_keys = set()
-
-    cutoff_date = datetime.now() - timedelta(days=7)
-
-    # Sweep all JSON logs
-    for log_file in sorted(log_dir.glob("*.json"), key=lambda f: f.stat().st_mtime):
-        try:
-            mtime = datetime.fromtimestamp(log_file.stat().st_mtime)
-            if mtime < cutoff_date:
-                continue
-
-            filename = log_file.name
-            if "intraday" in filename or "hero" in filename or "sensex" in filename or "nifty" in filename:
-                strategy = "INTRADAY OPTIONS"
-                is_btst = False
-            elif "btst" in filename:
-                strategy = "BTST OPTIONS"
-                is_btst = True
-            else:
-                continue
-
-            date_key = mtime.strftime('%Y-%m-%d')
-
-            # Calculate trade start & end times cleanly
-            date_digits = mtime.strftime('%Y%m%d')
-            if is_btst:
-                # BTST Entry is always 03:00 PM IST (afternoon scan)
-                start_time_str = mtime.strftime('%Y-%m-%d 03:00 PM')
-                # BTST Exit Window is Next Trading Morning (09:15 AM - 11:30 AM IST)
-                days_to_add = 3 if mtime.weekday() == 4 else 1  # Skip weekend if Friday
-                next_day = mtime + timedelta(days=days_to_add)
-                end_time_str = next_day.strftime('%Y-%m-%d 11:30 AM')
-            else:
-                # Intraday Entry is the scan time (e.g. 09:50 AM)
-                start_time_str = mtime.strftime('%Y-%m-%d %I:%M %p')
-                # Intraday Exit is Same Day Market Close at 03:30 PM IST
-                end_time_str = mtime.strftime('%Y-%m-%d 03:30 PM')
-
-            with open(log_file, 'r', encoding='utf-8') as f:
-                data = json.load(f)
-
-            candidates = []
-            if "selected_candidates" in data:
-                candidates = data["selected_candidates"]
-            elif "candidates" in data:
-                candidates = data["candidates"]
-            elif "stocks" in data and "index" in data:
-                candidates = data["stocks"] + data["index"]
-            elif "results" in data and "stocks" in data["results"]:
-                candidates = data["results"]["stocks"] + data["results"].get("index", [])
-
-            for c in candidates:
-                if isinstance(c, dict) and "symbol" in c:
-                    symbol = c.get("symbol", "")
-                    opt_type = c.get("option_type", "CE")
-                    opt_sym = c.get("option_symbol") or f"{symbol}_{c.get('strike', '')}_{opt_type}"
-
-                    dedup_key = (date_key, strategy, opt_sym)
-                    if dedup_key in seen_keys:
-                        continue
-                    seen_keys.add(dedup_key)
-
-                    total_signals += 1
-                    entry = float(c.get("entry_price", c.get("ltp", 0.0)))
-                    t1 = float(c.get("t1", entry * (1.25 if is_btst else 1.12)))
-                    t2 = float(c.get("t2", entry * (1.50 if is_btst else 1.20)))
-                    sl = float(c.get("powerful_sl", c.get("sl", entry * (0.85 if is_btst else 0.88))))
-                    lots = int(c.get("recommended_qty", 1))
-                    lot_sz = int(c.get("lot_size", 1))
-                    tot_qty = lots * lot_sz
-                    cap = float(c.get("capital_needed", entry * tot_qty))
-
-                    actual_exit = entry
-                    actual_pnl = 0.0
-                    actual_pnl_pct = 0.0
-                    status_note = "OPEN"
-
-                    # 1. Check Intraday State for Verified Execution (Priority 1)
-                    matched_trade = None
-                    if not is_btst:
-                        # Exact match
-                        if opt_sym in intraday_state:
-                            t = intraday_state[opt_sym]
-                            if t.get("trade_date") == date_digits:
-                                matched_trade = t
-                        else:
-                            # Prefix or key match
-                            for k, t in intraday_state.items():
-                                if (k == opt_sym or k.endswith(f":{opt_sym}")) and t.get("trade_date") == date_digits:
-                                    matched_trade = t
-                                    break
-
-                    if matched_trade:
-                        actual_exit = float(matched_trade.get("close_price", entry))
-                        actual_pnl = float(matched_trade.get("pnl", 0.0))
-                        actual_pnl_pct = float(matched_trade.get("pnl_pct", 0.0))
-                        reason = matched_trade.get("close_reason", "")
-                        if reason == "T2_HIT": status_note = "TARGET 2 HIT 🔥"
-                        elif reason == "T1_HIT": status_note = "TARGET 1 HIT 🎯"
-                        elif reason == "SL_HIT": status_note = "SL HIT 🛑"
-                        elif "EOD" in reason:
-                            status_note = "EOD CLOSED (PROFIT) 📈" if actual_pnl > 0 else ("EOD CLOSED (LOSS) 📉" if actual_pnl < 0 else "EOD CLOSED (FLAT)")
-                        else: status_note = reason or "CLOSED"
-
-                        # Use exact start/end times from state
-                        if matched_trade.get("signal_time"):
-                            try:
-                                st = datetime.fromisoformat(str(matched_trade["signal_time"]).replace("Z", "+00:00"))
-                                start_time_str = st.strftime('%Y-%m-%d %I:%M %p')
-                            except: pass
-                        if matched_trade.get("close_time"):
-                            try:
-                                ct = datetime.fromisoformat(str(matched_trade["close_time"]).replace("Z", "+00:00"))
-                                end_time_str = ct.strftime('%Y-%m-%d %I:%M %p')
-                            except: pass
-
-                    # 2. Historical Candle Evaluation for BTST or missing Intraday (Priority 2)
-                    elif kite is not None:
-                        tok = token_map.get(opt_sym)
-                        if tok:
-                            try:
-                                import time as time_pkg
-                                time_pkg.sleep(0.35) # Rate limit protection
-
-                                if is_btst:
-                                    # BTST Exit Window: 09:15 to 11:30 AM on next trading day
-                                    # already calculated next_day
-                                    eval_start = datetime.combine(next_day.date(), datetime.min.time()).replace(hour=9, minute=15)
-                                    eval_end = datetime.combine(next_day.date(), datetime.min.time()).replace(hour=11, minute=30)
-                                    candles = kite.historical_data(tok, eval_start, eval_end, "5minute")
-                                    if candles:
-                                        for cd in candles:
-                                            h, l = cd["high"], cd["low"]
-                                            if h >= t2:
-                                                actual_exit, status_note = t2, "TARGET 2 HIT 🔥"
-                                                break
-                                            elif h >= t1 and status_note != "TARGET 2 HIT 🔥":
-                                                actual_exit, status_note = t1, "TARGET 1 HIT 🎯"
-                                            elif l <= sl:
-                                                actual_exit, status_note = sl, "SL HIT 🛑"
-                                                break
-                                        if status_note == "OPEN":
-                                            actual_exit = candles[-1]["close"]
-                                            status_note = "11:30 AM EXIT (PROFIT) 📈" if actual_exit >= entry else "11:30 AM EXIT (LOSS) 📉"
-                                else:
-                                    # Intraday missing from state: evaluate day candles
-                                    eval_start = datetime.combine(mtime.date(), datetime.min.time()).replace(hour=9, minute=50)
-                                    eval_end = datetime.combine(mtime.date(), datetime.min.time()).replace(hour=15, minute=25)
-                                    candles = kite.historical_data(tok, eval_start, eval_end, "5minute")
-                                    if candles:
-                                        for cd in candles:
-                                            h, l = cd["high"], cd["low"]
-                                            if h >= t2:
-                                                actual_exit, status_note = t2, "TARGET 2 HIT 🔥"
-                                                break
-                                            elif h >= t1 and status_note != "TARGET 2 HIT 🔥":
-                                                actual_exit, status_note = t1, "TARGET 1 HIT 🎯"
-                                            elif l <= sl:
-                                                actual_exit, status_note = sl, "SL HIT 🛑"
-                                                break
-                                        if status_note == "OPEN":
-                                            actual_exit = candles[-1]["close"]
-                                            status_note = "3:25 PM EXIT (PROFIT) 📈" if actual_exit >= entry else "3:25 PM EXIT (LOSS) 📉"
-
-                                actual_pnl = round((actual_exit - entry) * tot_qty, 2)
-                                actual_pnl_pct = round(((actual_exit - entry) / entry * 100) if entry else 0.0, 2)
-                            except Exception:
-                                pass
-
-                    # 3. Fallback Pricing Model (Priority 3)
-                    if status_note == "OPEN" or actual_exit == entry:
-                        if not is_btst:
-                            # Conservative intraday fallback
-                            actual_exit = entry
-                            actual_pnl = 0.0
-                            status_note = "UNOBSERVED (FLAT)"
-                        else:
-                            # BTST fallback
-                            actual_exit = entry
-                            actual_pnl = 0.0
-                            status_note = "AWAITING EXIT WINDOW"
-
-                    if actual_pnl >= 0:
-                        total_wins += 1
-
-                    total_capital += cap
-                    total_pnl += actual_pnl
-
-                    opt_display = format_contract_display(c)
-                    all_signals.append({
-                        "Trade Start Time": start_time_str,
-                        "Trade End Time": end_time_str,
-                        "Strategy": strategy,
-                        "Symbol": symbol,
-                        "Contract": opt_display,
-                        "Type": opt_type,
-                        "Strike": c.get("strike", ""),
-                        "Signal Entry (₹)": entry,
-                        "Powerful SL (₹)": sl,
-                        "Target 1 (₹)": t1,
-                        "Target 2 (₹)": t2,
-                        "Lots": lots,
-                        "Lot Size": lot_sz,
-                        "Capital Needed (₹)": cap,
-                        "Actual Exit (₹)": actual_exit,
-                        "Actual P&L (₹)": actual_pnl,
-                        "Return (%)": actual_pnl_pct,
-                        "Audit Status": status_note,
-                        "Score": c.get("score", 70),
-                    })
-        except Exception:
-            continue
-
+    all_signals = collect_rows(kite, instruments, datetime.now().date())
     if not all_signals:
         print("No signals found in logs for the past 7 days.")
         return
+    s = summarize(all_signals)
 
     df = pd.DataFrame(all_signals)
-    df = df.sort_values(by="Trade Start Time", ascending=False)
+    df = df.sort_values(by=["Trade Date", "Entry Time"], ascending=False)
 
     output_file = f"Weekly_Trade_Audit_{datetime.now().strftime('%Y-%m-%d')}.xlsx"
     df.to_excel(output_file, index=False, sheet_name='Weekly Signal Audit')
@@ -429,20 +319,19 @@ def generate_weekly_audit_excel():
         if bot_token and chat_id:
             print("Dispatching Weekly Audit Report & Excel file to Telegram...")
 
-            win_rate = (total_wins / total_signals * 100) if total_signals else 0.0
-            pnl_sign = "+" if total_pnl >= 0 else ""
-            ret_pct = (total_pnl / total_capital * 100) if total_capital else 0.0
+            win_rate = (s["wins"] / s["graded"] * 100) if s["graded"] else 0.0
+            ret_pct = (s["net"] / s["capital"] * 100) if s["capital"] else 0.0
 
             from telegram_alerts import tg_ui as ui
             summary_msg = ui.join(
-                ui.header(ui.tone(total_pnl), "Weekly options & BTST audit",
+                ui.header(ui.tone(s["net"]), "Weekly options & BTST audit",
                           f"week ending {datetime.now().strftime('%d %b %Y')}"),
                 ui.RULE,
-                ui.kv([("Net P&L", f"{ui.rupees(total_pnl, 0, signed=True)}  {ret_pct:+.1f}%"),
-                       ("Setups", f"{total_signals}  (deduplicated)"),
-                       ("Win rate", f"{win_rate:.0f}%  {total_wins}W / {total_signals - total_wins}L"),
-                       ("Capital", ui.rupees(total_capital, 0))]),
-                ui.note("Trade-by-trade workbook attached and saved to Google Drive."),
+                ui.kv([("Net P&L", f"{ui.rupees(s['net'], 0, signed=True)}  {ret_pct:+.1f}%"),
+                       ("Setups", f"{s['signals']}  ({s['ungraded']} not graded yet)" if s["ungraded"] else str(s["signals"])),
+                       ("Win rate", f"{win_rate:.0f}%  {s['wins']}W / {s['graded'] - s['wins']}L"),
+                       ("Capital", ui.rupees(s["capital"], 0))]),
+                ui.note("After charges. Trades without a result yet are listed but not counted. Trade-by-trade workbook attached and saved to Google Drive."),
                 ui.footer("paper"))
             if ui.send(bot_token, chat_id, summary_msg) and ui.send_document(
                     bot_token, chat_id, output_file,

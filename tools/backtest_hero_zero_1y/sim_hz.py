@@ -207,6 +207,7 @@ class Cfg:
     iv_mult: float = 1.15
     slip: float = 0.01                     # fraction of premium lost per fill
     one_trade_per_day: bool = False
+    recent_min_pct: float = 0.0            # agreeN / flipN: recent move must exceed this (in %) to count
 
 
 NIFTY_LIVE = Cfg()
@@ -229,6 +230,18 @@ def pick(day: Day, m: int, cfg: Cfg, sigma: float):
             "PE" if (spot < day.o[0] and spot < day.c[max(0, m - 30)]) else None)
         if side is None:
             return None
+    elif cfg.side_rule.startswith(("agree", "flip")):
+        # Day direction (spot vs open, as live) checked against the last N minutes:
+        # agreeN = skip when the recent move opposes the day; flipN = take the recent move's side instead.
+        # A recent move smaller than recent_min_pct (in %) does not count as opposing.
+        n = int(cfg.side_rule[5:] if cfg.side_rule.startswith("agree") else cfg.side_rule[4:])
+        side = "CE" if spot > day.o[0] else "PE"
+        recent = (spot - day.c[max(0, m - n)]) / spot * 100
+        opposes = (side == "CE" and recent < -cfg.recent_min_pct) or (side == "PE" and recent > cfg.recent_min_pct)
+        if opposes:
+            if cfg.side_rule.startswith("agree"):
+                return None
+            side = "CE" if side == "PE" else "PE"
     else:  # range (SENSEX live)
         hh, ll = np.max(day.h[:m + 1]), np.min(day.l[:m + 1])
         pos = (spot - ll) / (hh - ll) if hh > ll else 0.5

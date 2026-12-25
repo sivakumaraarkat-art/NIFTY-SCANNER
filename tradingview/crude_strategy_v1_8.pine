@@ -1,0 +1,861 @@
+// This Pine Script code is subject to the Mozilla Public License 2.0 at https://mozilla.org/MPL/2.0/
+//@version=6
+strategy("MCX Crude Oil Strategy v1.8 (Backtest)", shorttitle="Crude Strat v1.8", overlay=true, initial_capital=200000, default_qty_type=strategy.fixed, default_qty_value=1, commission_type=strategy.commission.percent, commission_value=0.015, slippage=1, process_orders_on_close=true, calc_on_every_tick=true, use_bar_magnifier=true, max_labels_count=500, max_lines_count=500, dynamic_requests=true)
+
+// Intended for a standard MCX Crude Oil futures 5-minute chart (1 lot = 100 barrels).
+// Signals and trade-state changes are confirmed at candle close.
+// v1.7 changes (backtest 22-Oct to 22-Dec-2026, Kite 5m CRUDEOIL futures, 45 sessions):
+// 1. Default mode is now Opening Range Breakout. The trend mode lost money even before charges
+//    (PF 1.02 gross, 0.70 after charges, ~3.7 trades a day). ORB with the settings below: 41 trades,
+//    PF 1.71, profit in both halves of the test. Short sample: paper-trade before using real money.
+// 2. Futures stop 2.0 x ATR (was 1.4), TP2 2.5R (was 2.0R), full position held to TP2. TP1 (1R) now
+//    only moves the stop to breakeven. 1.4-ATR stops were hit by normal crude noise.
+// 3. Position size is in LOTS. Quantity is converted with syminfo.pointvalue, so 1 lot is always
+//    100 barrels whatever TradingView's contract multiplier is (v1.6 default 100 could mean 100 lots).
+// 4. Partial TP1 booking only when the lots can actually be split (needs 2+ lots).
+// 5. Max trades per day (default 2) on top of the losing-SL kill-switch.
+// 6. Internal state is kept in step with the broker emulator: if one side is flat and the other is
+//    not, the position is closed / the state is reset, so labels and Strategy Tester agree.
+// 7. TP2 re-entry no longer cancels itself during the pullback it waits for (core trend only);
+//    re-entries are OFF by default (they lost money in the trend mode test).
+// 8. Square-off is enforced on the broker position too, and alerts fire on entries and exits.
+// v1.8 changes (30-session check 11-Nov to 22-Dec-2026; v1.7 PF 1.40 -> v1.8 PF 1.77):
+// 9. One entry per day by default: the 2nd trade of the day won 1 of 10 times in the test.
+// 10. Breakeven stop sits 3 points beyond entry so a breakeven exit covers charges (~Rs 420/lot).
+// 11. Optional minimum opening-range width (x ATR). Off by default: 1.0 helped in the test, but
+//     0.8 and 1.5 did not, so it is not proven. Try it in Deep Backtesting before switching it on.
+
+string TZ = "Asia/Kolkata"
+
+// ─────────────────────────────────────────────────────────────
+// 1. SIGNAL SETTINGS
+// ─────────────────────────────────────────────────────────────
+grpSig = "1. Confirmed Signals"
+
+signalStyle = input.string("Opening Range Breakout (ORB Only)", "Signal Mode", options=["Early Predictive (Supertrend + Price Filter + Reversal)", "Confirmed Trend Only (Supertrend + Price Filter + EMA)", "Opening Range Breakout (ORB Only)"], group=grpSig, display=display.none)
+stFactor = input.float(2.0, "Supertrend Sensitivity", minval=1.0, maxval=5.0, step=0.1, group=grpSig, display=display.none)
+stLen = input.int(10, "Supertrend ATR Length", minval=5, maxval=30, group=grpSig, display=display.none)
+minADX = input.float(15.0, "Minimum ADX Threshold", minval=0.0, maxval=35.0, step=1.0, group=grpSig)
+enableReversals = input.bool(false, "Enable Early Reversal Setups (confirmed at close)", group=grpSig)
+allowPositionReversals = input.bool(false, "Allow Position Reversals", group=grpSig)
+queueBlockedSetups = input.bool(true, "Remember Setups Blocked by Cooldown or Exit", group=grpSig)
+setupExpiryBars = input.int(3, "Pending Setup Lifetime (bars)", minval=1, maxval=50, group=grpSig)
+checkWindowOpen = input.bool(true, "Check Existing Trend When Entry Window Opens", group=grpSig)
+showOutcomeTags = input.bool(true, "Show TP, SL, Reversal and Session Exit Markers", group=grpSig)
+trailToBE = input.bool(true, "Move Stop to Entry After TP1 (effective next bar)", group=grpSig)
+minBarsBetween = input.int(6, "Minimum Bars Between ALL Entries", minval=1, maxval=50, group=grpSig, display=display.none)
+reenterAfterTP2 = input.bool(false, "Fresh Trend Entry After TP2 (trend modes)", group=grpSig)
+reentryWaitBars = input.int(1, "Minimum Bars After TP2", minval=1, maxval=50, group=grpSig)
+slCooldownBars = input.int(6, "Bars After Losing Stop Exit", minval=0, maxval=100, group=grpSig)
+pullbackAfterStop = input.bool(true, "5m EMA9 Pullback Gate After Losing Stop (Long & Short)", group=grpSig)
+stopPullbackEntries = input.bool(false, "Re-enter on EMA9 Pullback After Losing Stop", group=grpSig)
+reentryMode = input.string("Pullback then recovery", "TP2 Re-entry Confirmation", options=["Pullback then recovery", "Fresh breakout"], group=grpSig)
+reentryBreakoutBars = input.int(5, "Re-entry Breakout Lookback", minval=2, maxval=50, group=grpSig)
+useSpikeFilter = input.bool(true, "Filter Large Candles / Extended Entries", group=grpSig)
+maxEntryTR = input.float(2.0, "Maximum Entry True Range / Prior ATR", minval=0.5, step=0.1, group=grpSig)
+maxEntryExtension = input.float(1.5, "Maximum Entry Distance From EMA9 / Prior ATR", minval=0.1, step=0.1, group=grpSig)
+
+// ─────────────────────────────────────────────────────────────
+// 2. RISK, BACKTEST EXITS & SESSION SETTINGS
+// ─────────────────────────────────────────────────────────────
+grpLvl = "2. Risk, Exits & Sessions"
+
+lotsInput = input.int(1, "Lots (1 lot = 100 barrels)", minval=1, maxval=50, group=grpLvl)
+maxTradesPerDay = input.int(1, "Max Entries Per Day", minval=1, maxval=20, group=grpLvl)
+atrMultSL = input.float(2.0, "Futures ATR Stop Multiplier", minval=0.5, step=0.1, group=grpLvl, display=display.none)
+maxDailySL = input.int(3, "Max Regular SL Hits Per Day (Kill-Switch)", minval=1, maxval=10, group=grpLvl)
+rrRatio1 = input.float(1.0, "TP1 Risk/Reward (moves SL to BE)", minval=0.5, step=0.1, group=grpLvl, display=display.none)
+beOffsetPts = input.float(3.0, "Breakeven Stop Buffer (points beyond entry, covers charges)", minval=0.0, step=1.0, group=grpLvl)
+orbMinWidthATR = input.float(0.0, "Min Opening-Range Width (x ATR, 0 = off)", minval=0.0, step=0.1, group=grpLvl)
+rrRatio2 = input.float(2.5, "TP2 Risk/Reward (must exceed TP1)", minval=1.0, step=0.1, group=grpLvl, display=display.none)
+tp1QtyPct = input.float(0.0, "TP1 Partial Exit % (0 = hold 100% to TP2; needs 2+ lots)", minval=0.0, maxval=100.0, step=10.0, group=grpLvl)
+orbSession = input.session("0900-0915", "Opening Range (IST)", group=grpLvl, display=display.none)
+tradeSession = input.session("0915-2300", "Entry Window (IST)", group=grpLvl, display=display.none)
+exitHour = input.int(23, "Square-off Time (IST HH:MM)", minval=9, maxval=23, group=grpLvl, inline="exit")
+exitMinute = input.int(20, "", minval=0, maxval=59, group=grpLvl, inline="exit")
+filterMode = input.string("VWAP (required)", "Price Filter", options=["VWAP (required)", "EMA20 (explicit alternative)"], group=grpLvl)
+showVWAP = input.bool(true, "Plot Selected Price Filter", group=grpLvl)
+showORB = input.bool(true, "Plot ORB (latest day)", group=grpLvl)
+showCPR = input.bool(true, "Plot CPR & R1/S1 (latest day)", group=grpLvl)
+showHUD = input.bool(true, "Show Futures Dashboard", group=grpLvl)
+
+// ─────────────────────────────────────────────────────────────
+// 3. AUTOMATIC MCX ATM OPTIONS
+// ─────────────────────────────────────────────────────────────
+grpOpt = "3. Automatic MCX ATM Options"
+
+showOptions = input.bool(true, "Show Automatic ATM Option Panel", group=grpOpt)
+optionSLMult = input.float(1.4, "Option ATR Stop Multiplier", minval=0.1, step=0.1, group=grpOpt)
+showOptionEntryLabels = input.bool(false, "Show Large Option Entry Labels", group=grpOpt)
+strikeStep = input.int(50, "Strike interval (INR)", minval=1, group=grpOpt)
+
+// ─────────────────────────────────────────────────────────────
+// 4. APPEARANCE
+// ─────────────────────────────────────────────────────────────
+grpUI = "4. Dashboard & Label Appearance"
+
+numFutureBars = input.int(5, "Trade Line Extension (bars)", minval=2, maxval=15, group=grpUI, display=display.none)
+dashText = input.int(12, "Dashboard Text Size", minval=10, maxval=28, group=grpUI)
+dashValues = input.int(13, "Dashboard Value Size", minval=10, maxval=32, group=grpUI)
+dashHeading = input.int(14, "Dashboard Heading Size", minval=12, maxval=32, group=grpUI)
+labelText = input.int(12, "Signal Label Text Size", minval=10, maxval=28, group=grpUI)
+labelGap = input.float(2.0, "Option Label Distance (ATR)", minval=0.5, maxval=6.0, step=0.25, group=grpUI)
+dashSide = input.string("Top Right", "Dashboard Position", options=["Top Right", "Top Left", "Bottom Right", "Bottom Left"], group=grpUI)
+dashWidth = input.int(25, "Dashboard Width (% of chart)", minval=15, maxval=40, group=grpUI)
+showLevelTags = input.bool(true, "Show Entry / SL / TP Price Tags", group=grpUI)
+signalGap = input.float(0.6, "Futures Signal Label Distance (ATR)", minval=0.0, maxval=3.0, step=0.1, group=grpUI)
+
+string panelPosition = switch dashSide
+    "Top Left" => position.top_left
+    "Bottom Right" => position.bottom_right
+    "Bottom Left" => position.bottom_left
+    => position.top_right
+
+color uiBlue = #1649CC
+color uiWhite = #F5F7FB
+color uiInk = #111827
+color uiGreen = #DDF7DE
+color uiRed = #FFE3E3
+color uiYellow = #FFF0A6
+color uiBorder = #3C4656
+color uiLightBlue = #BCD7FA
+color uiBuy = #176B19
+color uiSell = #AF1717
+
+f_row(table t, int row, string key, string value, color bg, color ink, bool heading) =>
+    table.cell(t, 0, row, key, width=dashWidth * 0.54, bgcolor=heading ? bg : uiWhite, text_color=heading ? ink : uiInk, text_size=heading ? dashHeading : dashText, text_halign=text.align_left, text_formatting=text.format_bold)
+    table.cell(t, 1, row, value, width=dashWidth * 0.46, bgcolor=bg, text_color=ink, text_size=heading ? dashHeading : dashValues, text_halign=text.align_left, text_formatting=text.format_bold)
+
+// ─────────────────────────────────────────────────────────────
+// HELPERS & VALIDATION
+// ─────────────────────────────────────────────────────────────
+f_sessionMinute(string sess, bool endTime) =>
+    int pos = endTime ? 5 : 0
+    int(str.tonumber(str.substring(sess, pos, pos + 2))) * 60 + int(str.tonumber(str.substring(sess, pos + 2, pos + 4)))
+
+f_today(int minuteOfDay) =>
+    timestamp(TZ, year(time, TZ), month(time, TZ), dayofmonth(time, TZ), int(minuteOfDay / 60), minuteOfDay % 60)
+
+f_price(float value) =>
+    na(value) ? "-" : str.tostring(value, format.mintick)
+
+f_premium(float price) =>
+    na(price) ? "N/A" : str.tostring(price, "0.00")
+
+f_tag(float price, string txt, color col, bool above) =>
+    label.new(bar_index, price, txt, color=col, textcolor=color.white, style=above ? label.style_label_down : label.style_label_up, size=labelText, text_formatting=text.format_bold)
+
+int orbStartMinute = f_sessionMinute(orbSession, false)
+int orbEndMinute = f_sessionMinute(orbSession, true)
+int entryStartMinute = f_sessionMinute(tradeSession, false)
+int entryEndMinute = f_sessionMinute(tradeSession, true)
+
+if barstate.isfirst
+    if not chart.is_standard or syminfo.prefix != "MCX" or syminfo.type != "futures" or not str.contains(syminfo.ticker, "CRUDEOIL")
+        runtime.error("Use an MCX CRUDEOIL futures chart with standard candles.")
+    if not timeframe.isminutes or (timeframe.multiplier != 1 and timeframe.multiplier != 3 and timeframe.multiplier != 5 and timeframe.multiplier != 15)
+        runtime.error("Use a 1, 3, 5 or 15 minute chart.")
+    if rrRatio2 <= rrRatio1
+        runtime.error("TP2 risk/reward must be greater than TP1.")
+
+// ─────────────────────────────────────────────────────────────
+// POSITION SIZE (lots -> TradingView quantity)
+// ─────────────────────────────────────────────────────────────
+float barrelsPerLot = str.startswith(syminfo.ticker, "CRUDEOILM") ? 10.0 : 100.0
+float qtyPerLot = barrelsPerLot / math.max(syminfo.pointvalue, 0.000001)
+float tradeQty = lotsInput * qtyPerLot
+int tp1Lots = int(math.floor(lotsInput * tp1QtyPct / 100.0))
+bool fullTP1Exit = tp1QtyPct >= 100.0
+bool partialTP1 = not fullTP1Exit and tp1Lots >= 1 and tp1Lots < lotsInput
+float tp1Qty = tp1Lots * qtyPerLot
+
+// ─────────────────────────────────────────────────────────────
+// INDICATOR CALCULATIONS
+// ─────────────────────────────────────────────────────────────
+float ema9 = ta.ema(close, 9)
+float ema20 = ta.ema(close, 20)
+float vwapVal = ta.vwap(hlc3)
+bool useVwap = filterMode == "VWAP (required)"
+float filterVal = useVwap ? vwapVal : ema20
+float rsiVal = ta.rsi(close, 14)
+[macdLine, signalLine, histLine] = ta.macd(close, 12, 26, 9)
+float atrVal = ta.atr(14)
+float trVal = ta.tr(true)
+[diPlus, diMinus, adxVal] = ta.dmi(14, 14)
+[stVal, stDir] = ta.supertrend(stFactor, stLen)
+
+bool stBull = stDir < 0
+bool stBear = stDir > 0
+float entryATRBase = atrVal[1]
+bool spikeOk = not useSpikeFilter or (not na(entryATRBase) and entryATRBase > 0 and trVal <= entryATRBase * maxEntryTR and math.abs(close - ema9) <= entryATRBase * maxEntryExtension)
+float reentryPriorHigh = ta.highest(high[1], reentryBreakoutBars)
+float reentryPriorLow = ta.lowest(low[1], reentryBreakoutBars)
+bool dataReady = not na(filterVal) and not na(atrVal) and not na(adxVal) and not na(rsiVal) and not na(stVal) and not na(histLine[1])
+
+int istDay = year(time, TZ) * 10000 + month(time, TZ) * 100 + dayofmonth(time, TZ)
+bool isNewDay = barstate.isfirst or istDay != istDay[1]
+bool isLatestDay = year(time, TZ) == year(last_bar_time, TZ) and month(time, TZ) == month(last_bar_time, TZ) and dayofmonth(time, TZ) == dayofmonth(last_bar_time, TZ)
+
+int squareOffTime = timestamp(TZ, year(time, TZ), month(time, TZ), dayofmonth(time, TZ), exitHour, exitMinute)
+bool cutoffReached = time_close >= squareOffTime
+int orbStartTime = f_today(orbStartMinute)
+int orbEndTime = f_today(orbEndMinute)
+int entryStartTime = f_today(entryStartMinute)
+int entryEndTime = f_today(entryEndMinute)
+
+bool inOrbSession = time >= orbStartTime and time_close <= orbEndTime
+bool inTradeSession = time >= entryStartTime and time < entryEndTime and time_close <= entryEndTime
+
+[prevHigh, prevLow, prevClose] = request.security(syminfo.tickerid, "D", [high[1], low[1], close[1]], lookahead=barmerge.lookahead_on)
+float pivot = (prevHigh + prevLow + prevClose) / 3.0
+float bc = (prevHigh + prevLow) / 2.0
+float tc = 2.0 * pivot - bc
+float cprTop = math.max(tc, bc)
+float cprBot = math.min(tc, bc)
+float r1 = 2.0 * pivot - prevLow
+float s1 = 2.0 * pivot - prevHigh
+
+// ─────────────────────────────────────────────────────────────
+// OPENING RANGE
+// ─────────────────────────────────────────────────────────────
+var float orbHigh = na
+var float orbLow = na
+var bool orbStarted = false
+var bool orbComplete = false
+var int orbLastClose = na
+var bool orbTradedLong = false
+var bool orbTradedShort = false
+
+if isNewDay
+    orbStarted := false
+    orbComplete := false
+    orbLastClose := na
+    orbHigh := na
+    orbLow := na
+    orbTradedLong := false
+    orbTradedShort := false
+
+if inOrbSession and barstate.isconfirmed
+    if time == orbStartTime
+        orbStarted := true
+    else if na(orbLastClose) or time != orbLastClose
+        orbStarted := false
+    orbLastClose := time_close
+    orbComplete := orbStarted and time_close == orbEndTime
+    orbHigh := na(orbHigh) ? high : math.max(orbHigh, high)
+    orbLow := na(orbLow) ? low : math.min(orbLow, low)
+
+bool afterOrb = time >= orbEndTime and orbComplete and not na(orbHigh) and not na(orbLow) and (orbMinWidthATR <= 0 or (orbHigh - orbLow) >= orbMinWidthATR * atrVal)
+
+bool crossedOrbHigh = ta.crossover(close, orbHigh)
+bool crossedOrbLow = ta.crossunder(close, orbLow)
+bool crossedFilter = ta.cross(close, filterVal)
+float filterCrossCum = ta.cum(crossedFilter ? 1.0 : 0.0)
+int filterCrosses10 = int(math.round(filterCrossCum - nz(filterCrossCum[10])))
+
+bool adxOk = adxVal >= minADX
+bool notFlatVwapChop = math.abs(close - filterVal) >= atrVal * 0.35 and filterCrosses10 <= 1 and adxOk
+bool coreBullTrend = stBull and close > filterVal
+bool coreBearTrend = stBear and close < filterVal
+bool bullTrendState = coreBullTrend and ema9 > ema20 and rsiVal >= 53 and diPlus > diMinus and notFlatVwapChop
+bool bearTrendState = coreBearTrend and ema9 < ema20 and rsiVal <= 47 and diMinus > diPlus and notFlatVwapChop
+bool bullCandleConfirm = close > open and close >= ema9
+bool bearCandleConfirm = close < open and close <= ema9
+
+bool entryWindowOpened = inTradeSession and (isNewDay or not inTradeSession[1])
+var bool bullTrendLatched = false
+var bool bearTrendLatched = false
+if isNewDay or not inTradeSession
+    bullTrendLatched := false
+    bearTrendLatched := false
+else if entryWindowOpened and not checkWindowOpen
+    bullTrendLatched := coreBullTrend
+    bearTrendLatched := coreBearTrend
+if not coreBullTrend
+    bullTrendLatched := false
+if not coreBearTrend
+    bearTrendLatched := false
+
+bool bullStateTrigger = bullTrendState and bullCandleConfirm and not bullTrendLatched
+bool bearStateTrigger = bearTrendState and bearCandleConfirm and not bearTrendLatched
+
+bool orbLong = afterOrb and crossedOrbHigh and close > open and close > filterVal and rsiVal > 52 and adxOk and not orbTradedLong
+bool orbShort = afterOrb and crossedOrbLow and close < open and close < filterVal and rsiVal < 48 and adxOk and not orbTradedShort
+
+float swingLow5 = ta.lowest(low[1], 5)
+float swingHigh5 = ta.highest(high[1], 5)
+
+bool earlyBullRev = enableReversals and close > filterVal and (low <= swingLow5 or rsiVal[1] < 38) and close > open and close > high[1] and close > ema9 and rsiVal - rsiVal[1] >= 4.0 and histLine > histLine[1]
+bool earlyBearRev = enableReversals and close < filterVal and (high >= swingHigh5 or rsiVal[1] > 62) and close < open and close < low[1] and close < ema9 and rsiVal[1] - rsiVal >= 4.0 and histLine < histLine[1]
+
+bool rawBuy = switch signalStyle
+    "Opening Range Breakout (ORB Only)" => orbLong
+    "Confirmed Trend Only (Supertrend + Price Filter + EMA)" => bullStateTrigger or (orbLong and bullTrendState)
+    => bullStateTrigger or orbLong or (earlyBullRev and stBull)
+
+bool rawSell = switch signalStyle
+    "Opening Range Breakout (ORB Only)" => orbShort
+    "Confirmed Trend Only (Supertrend + Price Filter + EMA)" => bearStateTrigger or (orbShort and bearTrendState)
+    => bearStateTrigger or orbShort or (earlyBearRev and stBear)
+
+// ─────────────────────────────────────────────────────────────
+// FUTURES TRADE STATE & STRATEGY EXECUTION
+// ─────────────────────────────────────────────────────────────
+var int pendingDir = 0
+var int pendingSource = 0
+var int pendingBar = na
+var float pendingInvalidation = na
+
+var int tradeDir = 0
+var int lastSigBar = na
+var float activeEntry = na
+var float activeSL = na
+var float activeTP1 = na
+var float activeTP2 = na
+var int activeBarIdx = na
+var bool tp1Reached = false
+var string lastExit = "NONE"
+var int dailySLCount = 0
+var int dailyEntries = 0
+var int continuationDir = 0
+var int continuationExitBar = na
+var int lastLosingStopBar = na
+var int waitingForStopDir = 0
+var int stopPullbackTouchBar = na
+var int continuationPullbackBar = na
+var float continuationExitExtreme = na
+
+bool exitEvent = false
+bool tp1Event = false
+bool tp2Event = false
+bool finalBuy = false
+bool finalSell = false
+bool continuationEntry = false
+bool stopPullbackEntry = false
+bool closeSent = false
+
+if barstate.isconfirmed
+    if isNewDay
+        dailySLCount := 0
+        dailyEntries := 0
+        lastLosingStopBar := na
+        waitingForStopDir := 0
+        stopPullbackTouchBar := na
+        continuationDir := 0
+        continuationExitBar := na
+        continuationPullbackBar := na
+        continuationExitExtreme := na
+        pendingDir := 0
+        pendingSource := 0
+        pendingBar := na
+        pendingInvalidation := na
+
+        if strategy.position_size != 0
+            strategy.close_all(comment="SESSION RESET")
+            closeSent := true
+
+        if tradeDir != 0
+            lastExit := "SESSION RESET @ " + f_price(close[1])
+            if showOutcomeTags
+                f_tag(open, lastExit, color.gray, tradeDir == 1)
+            exitEvent := true
+
+        tradeDir := 0
+        activeEntry := na
+        activeSL := na
+        activeTP1 := na
+        activeTP2 := na
+        activeBarIdx := na
+        tp1Reached := false
+        lastSigBar := na
+
+    if tradeDir != 0 and bar_index > activeBarIdx
+        bool longTrade = tradeDir == 1
+        bool fullTP1Mode = fullTP1Exit
+        bool stopGap = longTrade ? open <= activeSL : open >= activeSL
+        bool tp1Gap = longTrade ? open >= activeTP1 : open <= activeTP1
+        bool tp2Gap = longTrade ? open >= activeTP2 : open <= activeTP2
+        bool stopTouched = longTrade ? low <= activeSL : high >= activeSL
+        bool tp1Touched = longTrade ? high >= activeTP1 : low <= activeTP1
+        bool tp2Touched = longTrade ? high >= activeTP2 : low <= activeTP2
+
+        float exitPrice = na
+        string exitReason = ""
+
+        bool isBEStop = tp1Reached and trailToBE
+        if not stopGap and not tp1Reached and tp1Gap
+            tp1Reached := true
+            tp1Event := true
+
+        if stopGap
+            exitPrice := open
+            exitReason := isBEStop ? "BE EXIT (GAP)" : "SL EXIT (GAP)"
+        else if fullTP1Mode and tp1Gap
+            exitPrice := activeTP1
+            exitReason := "TP1 HIT (FULL)"
+        else if not fullTP1Mode and tp2Gap
+            exitPrice := activeTP2
+            exitReason := "TP2 HIT"
+            tp2Event := true
+        else if stopTouched
+            exitPrice := activeSL
+            exitReason := isBEStop ? "BE EXIT" : "SL EXIT"
+            if tp2Touched or (tp1Touched and not tp1Reached)
+                exitReason := exitReason + " (AMBIGUOUS: STOP FIRST)"
+        else
+            if not tp1Reached and tp1Touched
+                tp1Reached := true
+                tp1Event := true
+            if fullTP1Mode and tp1Touched
+                exitPrice := activeTP1
+                exitReason := "TP1 HIT (FULL)"
+            else if not fullTP1Mode and tp2Touched
+                exitPrice := activeTP2
+                exitReason := "TP2 HIT"
+                tp2Event := true
+
+        if na(exitPrice) and cutoffReached
+            exitPrice := close
+            exitReason := "TIME EXIT"
+            strategy.close_all(comment="TIME EXIT")
+            closeSent := true
+
+        if tp1Event and not fullTP1Mode and showOutcomeTags
+            f_tag(activeTP1, partialTP1 ? "FUTURES TP1 booked" : "FUTURES TP1 touched (stop to BE)", color.new(#00bfa5, 15), longTrade)
+
+        if not na(exitPrice)
+            bool isRealSL = str.startswith(exitReason, "SL EXIT") and (exitPrice - activeEntry) * tradeDir < -syminfo.mintick * 0.5
+            bool isFullTPExit = tp2Event or (fullTP1Mode and tp1Event)
+            if isRealSL
+                dailySLCount += 1
+                lastLosingStopBar := bar_index
+                waitingForStopDir := pullbackAfterStop and timeframe.isminutes and timeframe.multiplier == 5 and signalStyle != "Opening Range Breakout (ORB Only)" ? tradeDir : 0
+                stopPullbackTouchBar := na
+
+            continuationDir := tp2Event and reenterAfterTP2 and signalStyle != "Opening Range Breakout (ORB Only)" ? tradeDir : 0
+            continuationExitBar := continuationDir != 0 ? bar_index : na
+            continuationPullbackBar := na
+            continuationExitExtreme := continuationDir == 1 ? high : continuationDir == -1 ? low : na
+            lastExit := exitReason + " @ " + f_price(exitPrice)
+
+            if showOutcomeTags
+                f_tag(exitPrice, lastExit, isFullTPExit ? color.new(#00c853, 5) : isRealSL ? color.new(#d50000, 10) : color.new(#607d8b, 10), longTrade)
+
+            exitEvent := true
+            tradeDir := 0
+            activeEntry := na
+            activeSL := na
+            activeTP1 := na
+            activeTP2 := na
+            activeBarIdx := na
+            tp1Reached := false
+
+        else if tp1Reached and trailToBE
+            activeSL := math.round_to_mintick(activeEntry + tradeDir * beOffsetPts)
+
+    // Keep the internal trade state and the broker emulator in step
+    if tradeDir == 0 and strategy.position_size != 0 and not closeSent
+        strategy.close_all(comment=exitEvent ? lastExit : "SYNC FLAT")
+    else if tradeDir != 0 and not na(activeBarIdx) and bar_index > activeBarIdx and strategy.position_size == 0 and not exitEvent
+        lastExit := "BROKER EXIT (stop/target filled first)"
+        if showOutcomeTags
+            f_tag(close, lastExit, color.new(#607d8b, 10), tradeDir == 1)
+        exitEvent := true
+        tradeDir := 0
+        activeEntry := na
+        activeSL := na
+        activeTP1 := na
+        activeTP2 := na
+        activeBarIdx := na
+        tp1Reached := false
+
+    if exitEvent
+        alert("CRUDE " + lastExit, alert.freq_once_per_bar_close)
+
+    bool killSwitchActive = dailySLCount >= maxDailySL
+    bool eligibleWindow = dataReady and inTradeSession and not cutoffReached and not killSwitchActive and dailyEntries < maxTradesPerDay
+    // v1.7: keep waiting through the pullback as long as the core trend (Supertrend + price filter) holds
+    bool continuationTrend = continuationDir == 1 ? coreBullTrend : continuationDir == -1 ? coreBearTrend : false
+    if not reenterAfterTP2 or signalStyle == "Opening Range Breakout (ORB Only)" or not eligibleWindow or not continuationTrend
+        continuationDir := 0
+        continuationExitBar := na
+        continuationPullbackBar := na
+        continuationExitExtreme := na
+
+    bool pendingValid = switch pendingSource
+        1 => pendingDir == 1 ? bullTrendState : bearTrendState
+        2 => afterOrb and (pendingDir == 1 ? close > orbHigh and close > filterVal and rsiVal > 52 and not orbTradedLong : close < orbLow and close < filterVal and rsiVal < 48 and not orbTradedShort) and (signalStyle != "Confirmed Trend Only (Supertrend + Price Filter + EMA)" or (pendingDir == 1 ? bullTrendState : bearTrendState))
+        3 => enableReversals and (pendingDir == 1 ? stBull and close > filterVal and close > ema9 and close > pendingInvalidation : stBear and close < filterVal and close < ema9 and close < pendingInvalidation)
+        => false
+
+    if not queueBlockedSetups or not eligibleWindow or not pendingValid or (not na(pendingBar) and bar_index - pendingBar > setupExpiryBars)
+        pendingDir := 0
+        pendingSource := 0
+        pendingBar := na
+        pendingInvalidation := na
+
+    if rawBuy and rawSell
+        pendingDir := 0
+        pendingSource := 0
+        pendingBar := na
+    else if eligibleWindow and (rawBuy or rawSell)
+        int signalDir = rawBuy ? 1 : -1
+        if pendingDir != signalDir
+            pendingDir := 0
+            pendingSource := 0
+            pendingBar := na
+            pendingInvalidation := na
+        bool acceptSetup = tradeDir == 0 or (allowPositionReversals and tradeDir != signalDir)
+        if acceptSetup
+            pendingDir := signalDir
+            pendingSource := signalStyle == "Opening Range Breakout (ORB Only)" ? 2 : (rawBuy ? bullStateTrigger : bearStateTrigger) ? 1 : (rawBuy ? orbLong : orbShort) ? 2 : 3
+            pendingBar := bar_index
+            pendingInvalidation := rawBuy ? low : high
+
+    if continuationDir != 0 and bar_index > continuationExitBar and na(continuationPullbackBar)
+        bool touchedEMA = continuationDir == 1 ? low <= ema9 : high >= ema9
+        if touchedEMA
+            continuationPullbackBar := bar_index
+
+    bool recoveryOk = not na(continuationPullbackBar) and bar_index > continuationPullbackBar and (continuationDir == 1 ? close > high[1] and close > ema9 and close > open and bullTrendState : close < low[1] and close < ema9 and close < open and bearTrendState)
+    bool breakoutOk = continuationDir == 1 ? close > reentryPriorHigh and close > continuationExitExtreme and bullTrendState : continuationDir == -1 ? close < reentryPriorLow and close < continuationExitExtreme and bearTrendState : false
+    bool continuationConfirmed = reentryMode == "Pullback then recovery" ? recoveryOk : breakoutOk
+    bool stopCooldownOk = na(lastLosingStopBar) or bar_index - lastLosingStopBar >= slCooldownBars
+    bool cooldownOk = na(lastSigBar) or bar_index - lastSigBar >= minBarsBetween
+    bool canEnter = eligibleWindow and cooldownOk and stopCooldownOk and spikeOk and not exitEvent
+
+    if waitingForStopDir != 0
+        if not eligibleWindow
+            waitingForStopDir := 0
+            stopPullbackTouchBar := na
+        else if stopCooldownOk and not exitEvent and na(stopPullbackTouchBar)
+            if (waitingForStopDir == 1 and low <= ema9) or (waitingForStopDir == -1 and high >= ema9)
+                stopPullbackTouchBar := bar_index
+
+    bool entryDirectionConfirm = pendingDir == 1 ? bullCandleConfirm : pendingDir == -1 ? bearCandleConfirm : false
+    bool continuationReady = canEnter and continuationConfirmed and tradeDir == 0 and (pendingDir == 0 or pendingDir == continuationDir) and continuationDir != 0 and not na(continuationExitBar) and bar_index - continuationExitBar >= reentryWaitBars and not (rawBuy and rawSell)
+
+    finalBuy := canEnter and continuationDir != 1 and pendingDir == 1 and entryDirectionConfirm and waitingForStopDir != 1 and not (rawBuy and rawSell) and (tradeDir == 0 or (allowPositionReversals and tradeDir == -1))
+    finalSell := canEnter and continuationDir != -1 and pendingDir == -1 and entryDirectionConfirm and waitingForStopDir != -1 and not (rawBuy and rawSell) and (tradeDir == 0 or (allowPositionReversals and tradeDir == 1))
+
+    if continuationReady
+        finalBuy := continuationDir == 1
+        finalSell := continuationDir == -1
+        continuationEntry := true
+
+    if stopPullbackEntries and waitingForStopDir != 0 and not na(stopPullbackTouchBar) and bar_index > stopPullbackTouchBar
+        bool recoveryBuy = waitingForStopDir == 1 and bullTrendState and close > open and close > ema9 and close > high[1]
+        bool recoverySell = waitingForStopDir == -1 and bearTrendState and close < open and close < ema9 and close < low[1]
+        if recoveryBuy and canEnter and tradeDir == 0 and (pendingDir == 0 or pendingDir == 1) and not rawSell and not finalBuy and not finalSell
+            finalBuy := true
+            stopPullbackEntry := true
+        else if recoverySell and canEnter and tradeDir == 0 and (pendingDir == 0 or pendingDir == -1) and not rawBuy and not finalBuy and not finalSell
+            finalSell := true
+            stopPullbackEntry := true
+
+    if finalBuy or finalSell
+        waitingForStopDir := 0
+        stopPullbackTouchBar := na
+        continuationDir := 0
+        continuationExitBar := na
+        continuationPullbackBar := na
+        continuationExitExtreme := na
+        if tradeDir != 0
+            lastExit := "REVERSAL EXIT @ " + f_price(close)
+            if showOutcomeTags
+                f_tag(close, lastExit, color.orange, tradeDir == 1)
+            exitEvent := true
+
+        tradeDir := finalBuy ? 1 : -1
+        if finalBuy
+            bullTrendLatched := true
+        if finalSell
+            bearTrendLatched := true
+        lastSigBar := bar_index
+        activeBarIdx := bar_index
+        activeEntry := close
+        dailyEntries += 1
+
+        float riskPts = math.max(atrVal * atrMultSL, syminfo.mintick)
+        activeSL := math.round_to_mintick(close - tradeDir * riskPts)
+
+        float actualRisk = math.abs(close - activeSL)
+        activeTP1 := math.round_to_mintick(close + tradeDir * math.max(actualRisk * rrRatio1, syminfo.mintick))
+        activeTP2 := math.round_to_mintick(close + tradeDir * math.max(actualRisk * rrRatio2, math.abs(activeTP1 - close) + syminfo.mintick))
+
+        tp1Reached := false
+        if finalBuy and (orbLong or pendingSource == 2)
+            orbTradedLong := true
+        if finalSell and (orbShort or pendingSource == 2)
+            orbTradedShort := true
+
+        pendingDir := 0
+        pendingSource := 0
+        pendingBar := na
+        pendingInvalidation := na
+
+        if finalBuy
+            strategy.entry("LONG_CRUDE", strategy.long, qty=tradeQty, comment="BUY")
+        else if finalSell
+            strategy.entry("SHORT_CRUDE", strategy.short, qty=tradeQty, comment="SELL")
+
+        alert("CRUDE " + (finalBuy ? "BUY" : "SELL") + " " + str.tostring(lotsInput) + " lot @ " + f_price(activeEntry) + " | SL " + f_price(activeSL) + " | TP1 (BE+" + str.tostring(beOffsetPts) + ") " + f_price(activeTP1) + " | TP2 " + f_price(activeTP2), alert.freq_once_per_bar_close)
+
+    // Maintain / update Strategy Exits (TP1 order only until it is reached, so it is never re-sent)
+    if tradeDir != 0
+        string entryId = tradeDir == 1 ? "LONG_CRUDE" : "SHORT_CRUDE"
+        string px = tradeDir == 1 ? "L_" : "S_"
+        string slTag = tp1Reached and trailToBE ? "BE" : "SL"
+        if fullTP1Exit
+            strategy.exit(px + "TP1", from_entry=entryId, stop=activeSL, limit=activeTP1, comment_profit="TP1", comment_loss=slTag)
+        else
+            if partialTP1 and not tp1Reached
+                strategy.exit(px + "TP1", from_entry=entryId, qty=tp1Qty, stop=activeSL, limit=activeTP1, comment_profit="TP1", comment_loss=slTag)
+            strategy.exit(px + "TP2", from_entry=entryId, stop=activeSL, limit=activeTP2, comment_profit="TP2", comment_loss=slTag)
+
+// ─────────────────────────────────────────────────────────────
+// INDICATOR PLOTS & SIGNAL LABELS
+// ─────────────────────────────────────────────────────────────
+plot(ema9, "9 EMA", color=#00bcd4, linewidth=2, display=display.pane)
+plot(ema20, "20 EMA", color=#ff9800, linewidth=2, display=display.pane)
+plot(showVWAP ? filterVal : na, "Selected Price Filter", color=#e040fb, linewidth=2, display=display.pane)
+plot(showORB and afterOrb and isLatestDay ? orbHigh : na, "ORB High", color=color.new(#00e676, 15), style=plot.style_linebr, linewidth=2, display=display.pane)
+plot(showORB and afterOrb and isLatestDay ? orbLow : na, "ORB Low", color=color.new(#ff5252, 15), style=plot.style_linebr, linewidth=2, display=display.pane)
+
+pTop = plot(showCPR and isLatestDay ? cprTop : na, "CPR Top", color=color.new(#ab47bc, 35), style=plot.style_linebr, display=display.pane)
+pBot = plot(showCPR and isLatestDay ? cprBot : na, "CPR Bottom", color=color.new(#ab47bc, 35), style=plot.style_linebr, display=display.pane)
+plot(showCPR and isLatestDay ? pivot : na, "Daily Pivot", color=color.new(#e040fb, 15), style=plot.style_linebr, display=display.pane)
+fill(pTop, pBot, color=color.new(#ab47bc, 86), title="CPR Zone")
+plot(showCPR and isLatestDay ? r1 : na, "Daily R1", color=color.new(#00e676, 40), style=plot.style_linebr, display=display.pane)
+plot(showCPR and isLatestDay ? s1 : na, "Daily S1", color=color.new(#ff5252, 40), style=plot.style_linebr, display=display.pane)
+
+if finalBuy or finalSell
+    string details = "Confirmed at " + str.format_time(time_close, "dd/MM HH:mm", TZ) + " IST\nFutures entry: " + f_price(activeEntry) + "\nOriginal SL: " + f_price(activeSL) + "\nTP1: " + f_price(activeTP1) + "\nTP2: " + f_price(activeTP2)
+    float signalY = finalBuy ? low - atrVal * signalGap : high + atrVal * signalGap
+    color signalColor = finalBuy ? uiBuy : uiSell
+    line.new(bar_index, finalBuy ? low : high, bar_index, signalY, color=signalColor, width=2)
+    label sig = f_tag(signalY, (stopPullbackEntry ? "SL PULLBACK RE-ENTRY\n" : continuationEntry ? "TP2 RE-ENTRY\n" : "") + (finalBuy ? "FUTURES BUY\n" : "FUTURES SELL\n") + f_price(close), signalColor, not finalBuy)
+    label.set_tooltip(sig, details)
+
+// ─────────────────────────────────────────────────────────────
+// ACTIVE FUTURES LINES AND PRICE TAGS
+// ─────────────────────────────────────────────────────────────
+var array<line> tradeLines = array.new_line()
+var array<label> levelTags = array.new_label()
+
+f_levelTag(int x, float y, string title, color ink) =>
+    label.new(x, y, title + " " + f_price(y), style=label.style_label_left, color=#101820, textcolor=ink, size=labelText, text_formatting=text.format_bold)
+
+if barstate.islast
+    while array.size(tradeLines) > 0
+        line.delete(array.pop(tradeLines))
+    while array.size(levelTags) > 0
+        label.delete(array.pop(levelTags))
+
+    if tradeDir != 0 and not na(activeBarIdx)
+        int x2 = bar_index + numFutureBars
+        bool beStop = tp1Reached and trailToBE
+        array.push(tradeLines, line.new(activeBarIdx, activeEntry, x2, activeEntry, color=color.white, width=2, style=line.style_dashed))
+        array.push(tradeLines, line.new(activeBarIdx, activeSL, x2, activeSL, color=beStop ? #B0BEC5 : #FF5252, width=2, style=line.style_dashed))
+        array.push(tradeLines, line.new(activeBarIdx, activeTP1, x2, activeTP1, color=#50EF48, width=2, style=line.style_dashed))
+        array.push(tradeLines, line.new(activeBarIdx, activeTP2, x2, activeTP2, color=#00DAE0, width=2, style=line.style_dashed))
+        if showLevelTags
+            array.push(levelTags, f_levelTag(x2, activeEntry, "ENTRY", color.white))
+            array.push(levelTags, f_levelTag(x2, activeSL, beStop ? "BE SL" : "SL", beStop ? #CFD8DC : #FF8080))
+            array.push(levelTags, f_levelTag(x2, activeTP1, "TP1", #72FF68))
+            array.push(levelTags, f_levelTag(x2, activeTP2, "TP2", #63F7FB))
+
+// ─────────────────────────────────────────────────────────────
+// AUTOMATIC MCX ATM OPTIONS BASKET
+// ─────────────────────────────────────────────────────────────
+string optionRoot = str.startswith(syminfo.ticker, "CRUDEOILM") ? "CRUDEOILM" : "CRUDEOIL"
+int rootLength = str.length(optionRoot)
+bool datedFuture = str.length(syminfo.ticker) == rootLength + 5 and not str.contains(syminfo.ticker, "!")
+string monthCode = datedFuture ? str.substring(syminfo.ticker, rootLength, rootLength + 1) : ""
+int monthIndex = datedFuture ? str.pos("FGHJKMNQUVXZ", monthCode) : na
+int contractYear = datedFuture ? int(str.tonumber(str.substring(syminfo.ticker, rootLength + 1))) : na
+int contractMonth = not na(monthIndex) ? monthIndex + 1 : na
+bool contractKnown = datedFuture and not na(contractYear) and contractYear >= 2000 and not na(contractMonth) and contractMonth >= 1 and contractMonth <= 12
+
+f_optionSymbol(string expiry, int strike, bool callOption) =>
+    "MCX:" + optionRoot + expiry + (callOption ? "C" : "P") + str.tostring(strike)
+
+var string optionExpiry = ""
+var int optionExpiryEnd = na
+var int optionCenter = na
+var int basketRadius = 0
+var int probeCount = 0
+
+if showOptions and contractKnown and barstate.islastconfirmedhistory
+    optionCenter := int(math.round(close / strikeStep)) * strikeStep
+    int anchorTime = math.max(last_bar_time, time_close)
+    int startDay = (year(anchorTime, TZ) == contractYear and month(anchorTime, TZ) == contractMonth) ? math.max(1, dayofmonth(anchorTime, TZ)) : 1
+    for d = startDay to 31
+        int candidateEnd = timestamp(TZ, contractYear, contractMonth, d, 23, 20)
+        if month(candidateEnd, TZ) == contractMonth and candidateEnd > anchorTime
+            string code = str.format_time(candidateEnd, "yyMMdd", TZ)
+            [probe, probeTime] = request.security(f_optionSymbol(code, optionCenter, true), timeframe.period, [close, time], gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true)
+            probeCount += 1
+            if not na(probe) and probe > 0 and not na(probeTime)
+                optionExpiry := code
+                optionExpiryEnd := candidateEnd
+                basketRadius := math.min(4, int(math.floor((34 - probeCount) / 4.0)))
+                break
+
+bool expiryConfigured = optionExpiry != "" and not na(optionCenter)
+bool optionExpired = expiryConfigured and (barstate.isrealtime ? timenow : time_close) >= optionExpiryEnd
+int currentATM = int(math.round(close / strikeStep)) * strikeStep
+
+bool outsideBasket = expiryConfigured and math.abs(currentATM - optionCenter) > basketRadius * strikeStep
+array<float> cePrices = array.new_float(9, na)
+array<float> pePrices = array.new_float(9, na)
+array<float> ceTicks = array.new_float(9, na)
+array<float> peTicks = array.new_float(9, na)
+array<int> ceTimes = array.new_int(9, na)
+array<int> peTimes = array.new_int(9, na)
+
+if showOptions and expiryConfigured
+    for k = 0 to 2 * basketRadius
+        int strike = optionCenter + (k - basketRadius) * strikeStep
+        [cp, ct, ck] = request.security(f_optionSymbol(optionExpiry, strike, true), timeframe.period, [close, time, syminfo.mintick], gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true)
+        [pp, pt, pk] = request.security(f_optionSymbol(optionExpiry, strike, false), timeframe.period, [close, time, syminfo.mintick], gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true)
+        array.set(cePrices, k, cp)
+        array.set(pePrices, k, pp)
+        array.set(ceTicks, k, ck)
+        array.set(peTicks, k, pk)
+        array.set(ceTimes, k, ct)
+        array.set(peTimes, k, pt)
+
+float cePrice = na
+float pePrice = na
+float ceATR = na
+float peATR = na
+float ceTick = na
+float peTick = na
+int ceTime = na
+int peTime = na
+string ceSymbol = ""
+string peSymbol = ""
+bool usableBasket = showOptions and expiryConfigured and not optionExpired and not outsideBasket
+if usableBasket
+    int idx = int((currentATM - optionCenter) / strikeStep) + basketRadius
+    if idx >= 0 and idx <= 2 * basketRadius
+        cePrice := array.get(cePrices, idx)
+        pePrice := array.get(pePrices, idx)
+        ceTick := array.get(ceTicks, idx)
+        peTick := array.get(peTicks, idx)
+        ceTime := array.get(ceTimes, idx)
+        peTime := array.get(peTimes, idx)
+        ceSymbol := f_optionSymbol(optionExpiry, currentATM, true)
+        peSymbol := f_optionSymbol(optionExpiry, currentATM, false)
+
+// Option ATR is requested once per bar for the current ATM CE/PE (outside the loop, so it is
+// calculated on every bar; the chart symbol is a placeholder when no ATM option is selected)
+string ceAtrSymbol = ceSymbol != "" ? ceSymbol : syminfo.tickerid
+string peAtrSymbol = peSymbol != "" ? peSymbol : syminfo.tickerid
+float ceATRReq = request.security(ceAtrSymbol, timeframe.period, ta.atr(14), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true)
+float peATRReq = request.security(peAtrSymbol, timeframe.period, ta.atr(14), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true)
+ceATR := ceSymbol != "" ? ceATRReq : na
+peATR := peSymbol != "" ? peATRReq : na
+
+bool ceValid = usableBasket and not na(cePrice)
+bool peValid = usableBasket and not na(pePrice)
+string autoStatus = not contractKnown ? "Use dated MCX crude futures" : not expiryConfigured ? "No quoted expiry found; reload" : optionExpired ? "Option expiry cutoff" : outsideBasket ? "ATM outside loaded range; reload" : na(cePrice) or na(pePrice) ? "ATM option quote missing" : ceTime < time[1] or peTime < time[1] ? "Stale quotes; entry blocked" : "Live ATM quotes"
+
+var string lockedContract = ""
+var int lockedStrike = na
+var int lockedDirection = 0
+var float optionEntry = na
+var float optionSL = na
+var float optionTP1 = na
+var float optionTP2 = na
+var string optionStatus = "WAIT FOR NEW SIGNAL"
+
+if barstate.isconfirmed and isNewDay
+    lockedContract := ""
+    lockedStrike := na
+    lockedDirection := 0
+    optionEntry := na
+    optionSL := na
+    optionTP1 := na
+    optionTP2 := na
+    optionStatus := "WAIT FOR NEW SIGNAL"
+
+if barstate.isconfirmed and (finalBuy or finalSell)
+    lockedContract := ""
+    lockedStrike := na
+    lockedDirection := 0
+    optionEntry := na
+    optionSL := na
+    optionTP1 := na
+    optionTP2 := na
+    optionStatus := "Historical entry not captured"
+    if showOptions and (barstate.isrealtime or barstate.islastconfirmedhistory)
+        string selected = finalBuy ? ceSymbol : peSymbol
+        float premium = finalBuy ? cePrice : pePrice
+        float premiumATR = finalBuy ? ceATR : peATR
+        float tick = finalBuy ? ceTick : peTick
+        int quoteTime = finalBuy ? ceTime : peTime
+        bool validContract = finalBuy ? ceValid : peValid
+        optionStatus := not usableBasket ? autoStatus : not validContract ? "MCX crude option unavailable" : "Entry quote stale"
+        if selected != "" and validContract and quoteTime >= time[1] and not na(premium) and premium > 0
+            lockedContract := selected
+            lockedStrike := currentATM
+            lockedDirection := finalBuy ? 1 : -1
+            optionEntry := premium
+            optionStatus := "Option ATR / tick unavailable"
+            if not na(premiumATR) and premiumATR > 0 and not na(tick) and tick > 0 and premium > tick
+                float risk = math.min(math.max(premiumATR * optionSLMult, tick), premium - tick)
+                optionSL := math.max(tick, math.floor((premium - risk) / tick) * tick)
+                float actualRisk = premium - optionSL
+                optionTP1 := math.ceil((premium + actualRisk * rrRatio1) / tick) * tick
+                optionTP2 := math.max(optionTP1 + tick, math.ceil((premium + actualRisk * rrRatio2) / tick) * tick)
+                optionStatus := "Fixed option references"
+        if showOptionEntryLabels and lockedContract != ""
+            label.new(bar_index, finalBuy ? low - atrVal * labelGap : high + atrVal * labelGap, "BUY " + lockedContract + "\nENTRY " + f_premium(optionEntry) + " | SL " + f_premium(optionSL) + "\nT1 " + f_premium(optionTP1) + " | T2 " + f_premium(optionTP2), style=finalBuy ? label.style_label_up : label.style_label_down, color=uiBlue, textcolor=color.white, size=labelText)
+
+float lockedLTP = na
+int lockedQuoteTime = na
+if showOptions and expiryConfigured and not optionExpired and lockedContract != "" and not na(lockedStrike)
+    int lockedIdx = int((lockedStrike - optionCenter) / strikeStep) + basketRadius
+    if lockedIdx >= 0 and lockedIdx <= 2 * basketRadius
+        lockedLTP := lockedDirection == 1 ? array.get(cePrices, lockedIdx) : array.get(pePrices, lockedIdx)
+        lockedQuoteTime := lockedDirection == 1 ? array.get(ceTimes, lockedIdx) : array.get(peTimes, lockedIdx)
+string lockedQuoteStatus = lockedContract == "" ? "No locked entry" : optionExpired ? "Expiry cutoff" : na(lockedLTP) ? "Quote unavailable" : lockedQuoteTime < time[1] ? "Stale quote" : "Live quote"
+
+string signalStatus = dailySLCount >= maxDailySL and tradeDir == 0 ? "MAX DAILY SL HIT (HALT)" : dailyEntries >= maxTradesPerDay and tradeDir == 0 ? "MAX ENTRIES TODAY (" + str.tostring(maxTradesPerDay) + ")" : not dataReady ? "Indicator data missing" : not inTradeSession or cutoffReached ? "Outside entry window" : tradeDir != 0 ? "Tracking futures trade" : not na(lastLosingStopBar) and bar_index - lastLosingStopBar < slCooldownBars ? "SL cooldown: " + str.tostring(slCooldownBars - (bar_index - lastLosingStopBar)) + " bars" : not spikeOk ? "Spike / extension blocked" : not na(lastSigBar) and bar_index - lastSigBar < minBarsBetween ? "Entry cooldown" : continuationDir != 0 ? (reentryMode == "Pullback then recovery" ? (na(continuationPullbackBar) ? "TP2: awaiting EMA9 pullback" : "TP2: awaiting recovery close") : "TP2: awaiting fresh breakout") : waitingForStopDir != 0 ? (na(stopPullbackTouchBar) ? "Post-SL: awaiting EMA9 pullback" : "Post-SL: awaiting confirm close") : signalStyle == "Opening Range Breakout (ORB Only)" ? (afterOrb ? "ORB set; awaiting breakout" : "Building opening range") : bullTrendState ? "Bull filters; awaiting setup" : bearTrendState ? "Bear filters; awaiting setup" : "Trend filters not aligned"
+
+// ─────────────────────────────────────────────────────────────
+// DASHBOARD
+// ─────────────────────────────────────────────────────────────
+var table dashboard = table.new(panelPosition, 2, 12, bgcolor=uiWhite, frame_color=uiBorder, frame_width=1, border_color=uiBorder, border_width=1)
+if barstate.islast
+    table.clear(dashboard, 0, 0, 1, 11)
+    int row = 0
+    if showHUD
+        string state = dailySLCount >= maxDailySL and tradeDir == 0 ? "HALT (MAX SL)" : tradeDir == 1 ? "BUY " + f_price(activeEntry) : tradeDir == -1 ? "SELL " + f_price(activeEntry) : "NO ACTIVE TRADE"
+        color stateBg = dailySLCount >= maxDailySL and tradeDir == 0 ? uiYellow : tradeDir == 1 ? uiGreen : tradeDir == -1 ? uiRed : uiWhite
+        f_row(dashboard, row, "CRUDE " + timeframe.period + "m (v1.8)", state, stateBg, uiInk, false)
+        row += 1
+        f_row(dashboard, row, "FUTURES SL", f_price(activeSL) + "  [SLs: " + str.tostring(dailySLCount) + "/" + str.tostring(maxDailySL) + "]", uiRed, #941B22, false)
+        row += 1
+        f_row(dashboard, row, "FUTURES T1 / T2", f_price(activeTP1) + " / " + f_price(activeTP2), uiGreen, #14532D, false)
+        row += 1
+        f_row(dashboard, row, "SIGNAL STATUS", signalStatus, uiWhite, uiInk, false)
+        row += 1
+        f_row(dashboard, row, "SIZE / ENTRIES", str.tostring(lotsInput) + " lot (qty " + str.tostring(tradeQty) + ")  [" + str.tostring(dailyEntries) + "/" + str.tostring(maxTradesPerDay) + "]", uiWhite, uiInk, false)
+        row += 1
+    if showOptions
+        f_row(dashboard, row, "ATM " + str.tostring(currentATM) + " / " + optionExpiry, "CE " + f_premium(cePrice) + "\nPE " + f_premium(pePrice), uiLightBlue, uiInk, false)
+        row += 1
+        f_row(dashboard, row, "LOCKED CONTRACT", lockedContract == "" ? "NONE" : lockedContract, uiYellow, uiInk, false)
+        row += 1
+        f_row(dashboard, row, "LOCKED OPTION LTP", f_premium(lockedLTP) + "\n" + lockedQuoteStatus, uiLightBlue, uiInk, false)
+        row += 1
+        f_row(dashboard, row, "OPTION ENTRY / SL", f_premium(optionEntry) + " / " + f_premium(optionSL), uiRed, #941B22, false)
+        row += 1
+        f_row(dashboard, row, "OPTION T1 / T2", f_premium(optionTP1) + " / " + f_premium(optionTP2), uiGreen, #14532D, false)
+        row += 1
+        f_row(dashboard, row, "QUOTE STATUS", autoStatus, uiWhite, uiInk, false)
+        row += 1
+        f_row(dashboard, row, "REFERENCES ONLY", not na(optionSL) and tradeDir == 0 ? "Futures closed; last levels" : optionStatus, uiWhite, uiInk, false)

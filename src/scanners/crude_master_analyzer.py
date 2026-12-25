@@ -103,6 +103,18 @@ def last_trade_age_minutes(q: Dict[str, Any], now_ist: datetime) -> Optional[flo
     return (now_ist - ltt).total_seconds() / 60.0
 
 
+def previous_session_bar(kite: Any, token: int, session_date: str) -> Optional[Dict[str, Any]]:
+    """Daily candle of the last session before `session_date`, or None (levels then use the live quote)."""
+    try:
+        end = datetime.fromisoformat(session_date).date()
+        bars = kite.historical_data(token, (end - timedelta(days=10)).isoformat(), session_date, "day")
+        earlier = [b for b in bars or [] if str(b["date"])[:10] < session_date and float(b["close"]) > 0]
+        return earlier[-1] if earlier else None
+    except Exception as exc:                                  # noqa: BLE001 - display levels only
+        print(f"⚠️ Previous crude session not loaded ({type(exc).__name__}); using today's range.")
+        return None
+
+
 def session_vwap(q: Dict[str, Any], df_5m: "pd.DataFrame", session_date_str: str, fallback: float) -> float:
     """Exchange session VWAP (quote average_price); else 5-minute candles of the session day."""
     avg = float(q.get("average_price") or 0.0)
@@ -311,8 +323,65 @@ def render_close_review(reviews: List[Dict[str, Any]]) -> str:
     return "\n".join(lines).rstrip()
 
 
+def against_signal(p: Dict[str, Any]) -> List[str]:
+    """The indicators that do not agree with the bias, in the same terms the score uses."""
+    up = p["bias"] == "BULLISH"
+    ltp, rsi, out = float(p["future_ltp"]), float(p["rsi14"]), []
+    if (ltp > float(p["vwap"])) != up:
+        out.append("VWAP")
+    if p.get("ema9") is not None and p.get("ema21") is not None and (float(p["ema9"]) > float(p["ema21"])) != up:
+        out.append("EMA 9/21")
+    if p.get("ema50") is not None and (ltp > float(p["ema50"])) != up:
+        out.append("EMA 50")
+    if (rsi <= 45) if up else (rsi >= 55):
+        out.append(f"RSI {rsi:.0f}")
+    elif 45 < rsi < 55:
+        out.append(f"RSI {rsi:.0f} (neutral)")
+    return out
+
+
+def render_no_trade(p: Dict[str, Any], open_cards: Optional[List[Dict[str, Any]]] = None) -> str:
+    """Shown where the buy card would be, so a run without a card never looks like a cut-off message."""
+    if p["bias"] == "NEUTRAL":
+        lines = ["⏸️ <b>NO NEW TRADE</b>", ui.note("No clear side: bull and bear points are equal.")]
+    else:
+        lines = ["⏸️ <b>NO NEW TRADE</b> · weak signal",
+                 f"Strength <b>{int(p['tech_gap'])} of 85</b> · a buy card needs over {STRONG_GAP}"]
+        against = against_signal(p)
+        if against:
+            lines.append(f"Not {p['bias'].lower()}: {ui.esc(', '.join(against))}")
+    for r in open_cards or []:
+        c, buy = r["card"], float(r["card"]["ltp"])
+        name = ui.esc(f"{int(float(c['strike']))} {c['type']}")
+        lines.append("")
+        if r["pnl"] is None:
+            lines.append(f"📌 {r['sent_at']:%H:%M} card <b>{name}</b> · buy ₹{buy:,.1f} · price not available")
+            continue
+        if r["outcome"] == "close":
+            lines.append(f"📌 {r['sent_at']:%H:%M} card <b>{name}</b> · still open")
+            lines.append(f"₹{buy:,.1f} → <b>₹{r['exit']:,.1f}</b> · {ui.rupees(r['pnl'], 0, signed=True)} a lot"
+                         + (" · T1 touched" if r["t1_hit"] else ""))
+            lines.append(ui.note(f"SL ₹{float(c['sl']):,.1f} · T1 ₹{float(c['t1']):,.1f} · T2 ₹{float(c['t2']):,.1f}"))
+        else:
+            icon, word = _OUTCOME[r["outcome"]]
+            lines.append(f"📌 {r['sent_at']:%H:%M} card <b>{name}</b> · {icon} {word} at {r['exit_time']:%H:%M}")
+            lines.append(f"₹{buy:,.1f} → <b>₹{r['exit']:,.1f}</b> · {ui.rupees(r['pnl'], 0, signed=True)} a lot")
+    return "\n".join(lines)
+
+
+def earlier_cards(kite: Any, session_date: str, now: datetime) -> List[Dict[str, Any]]:
+    """Where today's earlier cards stand now. Best effort: it must never stop the alert."""
+    try:
+        return [review_card(kite, card, datetime.fromisoformat(a["sent_at"]), now)
+                for a in load_alerts(session_date) for card in a["cards"]]
+    except Exception as exc:                                  # noqa: BLE001 - status line only
+        print(f"⚠️ Earlier crude cards not shown ({type(exc).__name__})")
+        return []
+
+
 def render_crude_signal(p: Dict[str, Any], future: str, chg_pct: float, plans: List[Dict[str, Any]],
-                        close: bool = False, review: Optional[str] = None, levels_only: bool = False) -> str:
+                        close: bool = False, review: Optional[str] = None, levels_only: bool = False,
+                        open_cards: Optional[List[Dict[str, Any]]] = None) -> str:
     bias = p["bias"]
     icon = {"BULLISH": "🟢", "BEARISH": "🔴"}.get(bias, "⚪")
     ltp, vwap = float(p["future_ltp"]), float(p["vwap"])
@@ -351,11 +420,10 @@ def render_crude_signal(p: Dict[str, Any], future: str, chg_pct: float, plans: L
     if levels_only:
         closing.append(ui.note("Levels only at this hour. Trade alerts come at 17:30 and 19:30 "
                                "(backtest: 10:00 and 21:00 alerts lost money)."))
-    elif not trade_plans and bias != "NEUTRAL" and not is_strong(p.get("tech_gap")):
-        closing.append(ui.note(f"Weak signal (indicator gap {int(p['tech_gap'])} of 85; trade needs over {STRONG_GAP}): "
-                               "no trade."))
+    elif bias == "NEUTRAL" or not is_strong(p.get("tech_gap")):
+        closing += [ui.RULE, render_no_trade(p, open_cards), ui.RULE]
     elif not trade_plans:
-        closing.append(ui.note("No clear side (bull and bear points equal): no trade."))
+        closing.append(ui.note("Strong signal, but no at-the-money option was available: no trade."))
     if hedge and trade_plans:
         closing.append(ui.note(f"Hedge only if price breaks VWAP: {ui.short_contract(hedge['tradingsymbol'])} "
                                f"@ ₹{float(hedge['ltp']):.1f}, stop ₹{float(hedge['sl']):.1f}."))
@@ -414,11 +482,14 @@ def run_analysis(send_tg: bool = False, save_json: bool = False, close: bool = F
     af_high = float(af_ohlc.get("high", af_ltp) or af_ltp)
     af_low = float(af_ohlc.get("low", af_ltp) or af_ltp)
     af_close = float(af_ohlc.get("close", af_ltp) or af_ltp)
-    af_chg_pct = ((af_ltp - af_close) / af_close * 100.0) if af_close > 0 else 0.0
     trade_age = last_trade_age_minutes(af_q, now_ist)
     ltt = af_q.get("last_trade_time")
     session_date_str = (ltt if isinstance(ltt, datetime) else datetime.fromisoformat(str(ltt))).strftime("%Y-%m-%d") \
         if ltt else today_str
+    prev_day = previous_session_bar(kite, active_fut["instrument_token"], session_date_str)
+    if prev_day:                       # near midnight Kite's ohlc.close is already the closing session's own close
+        af_close = float(prev_day["close"])
+    af_chg_pct = ((af_ltp - af_close) / af_close * 100.0) if af_close > 0 else 0.0
     mult = contract_multiplier(active_fut.get("name"))
 
     # 2. Historical 5m & 15m technicals on active front-month future
@@ -448,11 +519,16 @@ def run_analysis(send_tg: bool = False, save_json: bool = False, close: bool = F
     ema50 = float(last_15m["ema50"])
     rsi14 = float(last_15m["rsi"])
 
-    pivot = (af_high + af_low + af_ltp) / 3.0
-    r1 = (2.0 * pivot) - af_low
-    s1 = (2.0 * pivot) - af_high
-    r2 = pivot + (af_high - af_low)
-    s2 = pivot - (af_high - af_low)
+    # Classic pivots come from a finished session: yesterday's while trading, today's for the next-session levels.
+    if prev_day and not close:
+        pv_high, pv_low, pv_close = (float(prev_day[k]) for k in ("high", "low", "close"))
+    else:
+        pv_high, pv_low, pv_close = af_high, af_low, af_ltp
+    pivot = (pv_high + pv_low + pv_close) / 3.0
+    r1 = (2.0 * pivot) - pv_low
+    s1 = (2.0 * pivot) - pv_high
+    r2 = pivot + (pv_high - pv_low)
+    s2 = pivot - (pv_high - pv_low)
 
     # 3. Nearest option expiry, ATM ±8 strikes around its own future
     exp_opts = [o for o in crude_opts if o["_exp"] == nearest_opt_exp]
@@ -687,8 +763,10 @@ def run_analysis(send_tg: bool = False, save_json: bool = False, close: bool = F
                 {"sent_at": r["sent_at"].isoformat(), "tradingsymbol": r["card"]["tradingsymbol"],
                  "entry": r["card"]["ltp"], "outcome": r["outcome"], "exit": r["exit"],
                  "exit_time": r["exit_time"].isoformat() if r["exit_time"] else None, "pnl": r["pnl"]} for r in reviews]
+        no_card = not close and not levels_only and not card_plans(plans, bias, tech_gap)
         tg_msg = render_crude_signal(summary_payload, active_fut["tradingsymbol"], af_chg_pct, plans, close=close,
-                                     review=review, levels_only=levels_only)
+                                     review=review, levels_only=levels_only,
+                                     open_cards=earlier_cards(kite, session_date_str, now_ist) if no_card else None)
         if _send_telegram(tg_msg) and not close and not levels_only:
             record_alert(session_date_str, now_ist, bias, plans, tech_gap)
 

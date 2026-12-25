@@ -57,8 +57,8 @@ def test_realized_vol_is_annualised_and_ignores_overnight_gaps():
 
 # ── intraday ─────────────────────────────────────────────────
 def test_entry_cutoff_and_direction_rules():
-    assert R.intraday_entry_allowed(time(12, 59))
-    assert not R.intraday_entry_allowed(time(13, 0))
+    assert R.intraday_entry_allowed(time(10, 55))
+    assert not R.intraday_entry_allowed(time(11, 0))
     assert R.direction_allowed("PE", "BEARISH ⚠️")
     assert not R.direction_allowed("PE", "NEUTRAL ⚖️")
 

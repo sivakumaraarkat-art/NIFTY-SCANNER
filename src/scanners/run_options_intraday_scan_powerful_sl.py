@@ -281,6 +281,26 @@ def session_vwap_from_candles(kite, token) -> float:
         return 0.0  # non-blocking: missing VWAP never blocks a trade
 
 
+def keep_strong_movers(kite, candidates: list) -> list:
+    """Only stocks already up (CE) or down (PE) INTRADAY_MIN_MOVE_PCT today; news picks get the same check as movers."""
+    if rules.INTRADAY_MIN_MOVE_PCT <= 0 or not candidates:
+        return candidates
+    try:
+        quotes = kite.quote([f"NSE:{c[0]}" for c in candidates])
+    except Exception as e:
+        print(f"⚠️ [MIN MOVE] No stock prices ({type(e).__name__}): no new trades this scan.")
+        return []
+    kept = []
+    for c in candidates:
+        q = quotes.get(f"NSE:{c[0]}") or {}
+        if rules.intraday_move_ok(c[1], q.get("last_price") or 0, (q.get("ohlc") or {}).get("close") or 0):
+            kept.append(c)
+    out = [c[0] for c in candidates if c not in kept]
+    if out:
+        print(f"🛡️ [MIN MOVE] Skipped, moved less than {rules.INTRADAY_MIN_MOVE_PCT:g}% in the trade's direction: {', '.join(out)}")
+    return kept
+
+
 def get_live_market_movers(kite, nfo_instruments, top_n=8) -> list:
     """Scan live F&O universe (all 200+ exchange stocks) for top gainers (CE) and top losers (PE)."""
     if kite is None:
@@ -413,8 +433,39 @@ def get_stock_sector(symbol: str) -> Optional[str]:
 # ──────────────────────────────────────────────────────────────
 # 3c. DAILY TRADE CAP & CIRCUIT BREAKER AUDIT
 # ──────────────────────────────────────────────────────────────
-def get_today_intraday_trade_stats(log_dir: Path, today_str: str) -> dict:
-    """Check how many unique trades were already logged today and track stop loss hits."""
+def refresh_trade_state(kite, today_str: str, now=None) -> dict | None:
+    """Today's trades re-checked on minute candles right now, in memory only.
+
+    The monitor saves stops every 2 minutes and starts in the same second as this scan, so its file
+    can be one stop behind (24-Dec-2026: third stop at 12:48, still counted as 2 at 12:50). The file is
+    not written here: the monitor stays its only writer during the scan. None = use the saved file.
+    """
+    try:
+        from src.scanners import intraday_trade_monitor as monitor
+        state = monitor.load_state()
+        signals = monitor.load_signals(today_str)
+        trades = state.get("trades", {})
+        still_open = [k for k in signals if k not in trades or trades[k].get("trade_date") != today_str
+                      or trades[k].get("status") == "OPEN"]
+        if not still_open:
+            return state
+        if kite is None:
+            print("⚠️ [STOP COUNT] No Kite connection: using the monitor's last saved count.")
+            return None
+        monitor.observe_trades(state, signals, kite, now or monitor.now_ist())
+        blind = [k for k in still_open if state["trades"][k].get("data_status") == "unavailable"]
+        if blind:
+            print(f"⚠️ [STOP COUNT] No candles for {', '.join(blind)}: a new stop there may not be counted.")
+        return state
+    except Exception as exc:
+        print(f"⚠️ [STOP COUNT] Live check failed ({type(exc).__name__}): using the monitor's last saved count.")
+        return None
+
+
+def get_today_intraday_trade_stats(log_dir: Path, today_str: str, state: dict | None = None) -> dict:
+    """Check how many unique trades were already logged today and track stop loss hits.
+
+    `state` is the freshly checked trade state; without it the monitor's saved file is read."""
     unique_symbols = set()
     today_underlying = set()
     successful_underlying = set()
@@ -425,35 +476,34 @@ def get_today_intraday_trade_stats(log_dir: Path, today_str: str) -> dict:
     open_underlying = set()
 
     state_file = log_dir / "intraday_trade_state.json"
-    if state_file.exists():
+    if state is not None or state_file.exists():
         try:
-            with open(state_file, "r", encoding="utf-8") as f:
-                state_data = json.load(f)
-                trades = state_data.get("trades", {})
-                for k, t in trades.items():
-                    if t.get("trade_date") == today_str:
-                        opt_sym = t.get("option_symbol", k)
-                        sym = t.get("symbol")
-                        if not sym and opt_sym:
-                            m = re.match(r"^([A-Z&-]+)\d{2}[A-Z]{3}", opt_sym)
-                            sym = m.group(1) if m else None
-                        unique_symbols.add(opt_sym)
+            state_data = state if state is not None else json.loads(state_file.read_text(encoding="utf-8"))
+            trades = state_data.get("trades", {})
+            for k, t in trades.items():
+                if t.get("trade_date") == today_str:
+                    opt_sym = t.get("option_symbol", k)
+                    sym = t.get("symbol")
+                    if not sym and opt_sym:
+                        m = re.match(r"^([A-Z&-]+)\d{2}[A-Z]{3}", opt_sym)
+                        sym = m.group(1) if m else None
+                    unique_symbols.add(opt_sym)
+                    if sym:
+                        today_underlying.add(sym)
+                    status = t.get("status", "")
+                    close_reason = t.get("close_reason", "")
+                    if status == "OPEN":
+                        open_options.add(opt_sym)
                         if sym:
-                            today_underlying.add(sym)
-                        status = t.get("status", "")
-                        close_reason = t.get("close_reason", "")
-                        if status == "OPEN":
-                            open_options.add(opt_sym)
-                            if sym:
-                                open_underlying.add(sym)
-                        if close_reason == "SL_HIT" or status == "SL_HIT":
-                            sl_hits += 1
-                            loss_options.add(opt_sym)
-                            if sym:
-                                loss_underlying.add(sym)
-                        elif close_reason in ("T1_HIT", "T2_HIT") or (t.get("pnl", 0) > 0 and status == "CLOSED"):
-                            if sym:
-                                successful_underlying.add(sym)
+                            open_underlying.add(sym)
+                    if close_reason == "SL_HIT" or status == "SL_HIT":
+                        sl_hits += 1
+                        loss_options.add(opt_sym)
+                        if sym:
+                            loss_underlying.add(sym)
+                    elif close_reason in ("T1_HIT", "T2_HIT") or (t.get("pnl", 0) > 0 and status == "CLOSED"):
+                        if sym:
+                            successful_underlying.add(sym)
         except Exception:
             pass
 
@@ -806,14 +856,14 @@ def print_powerful_sl_results(
     print("""
 1. ✅ BUY at LTP (Entry Price)
 2. ✅ SET SL at Disciplined 4-Layer SL (Tight 7-10% noise ceiling, NOT old 20% method!)
-3. ✅ T1 is a checkpoint only; EXIT 100% at Target 2 (1-year backtest: T2 exit beat T1)
+3. ✅ T1 is a checkpoint only; EXIT 100% at Target 2 (about +64%, 5-year backtest)
 4. ✅ Time stop: out at 90 min unless the option is up 3%
 5. ✅ IF price hits 98-99 and bounces: YOU WIN! (Your SL is protected)
 6. ✅ IF price keeps falling to SL: EXIT with disciplined loss
 7. ⏱️ 3:25 PM EOD SQUARE-OFF: Position closes at 3:25 PM market price if neither T1 nor SL reached
 
 ⚠️ KEY ADVANTAGES:
-   • Positive Risk-to-Reward (R:R): T1 points strictly exceed SL points (1.25R), T2 is 2x SL risk (2.0R)!
+   • Positive Risk-to-Reward (R:R): T1 is 1.35x and T2 is 4.7x the stop distance
    • Real ATM Strike & Live Quote: No arbitrary 1000 strike approximations!
    • Exchange Lot-Size Aware: Capital & risk scaled to exact exchange lot sizes.
    • Dynamic 4-Layer SL: Absorbs noise & stops premature stop-outs.
@@ -913,7 +963,7 @@ def save_execution_log(args, results: list[dict[str, Any]], log_dir: Path = ROOT
     for candidate in results:
         candidate["signal_time"] = scan_time
         candidate["signal_time_source"] = "scanner_observation_not_broker_fill"
-        candidate["entry_price_source"] = "scanner_quote_ltp_not_broker_fill"
+        candidate["entry_price_source"] = "scanner_quote_ask_not_broker_fill"
 
     log_dir.mkdir(parents=True, exist_ok=True)
     log_file = log_dir / f"intraday_scan_powerful_sl_{scan_datetime.strftime('%Y%m%d_%H%M%S')}.json"
@@ -948,7 +998,8 @@ def main():
         return
 
     today_str = datetime.now().strftime("%Y%m%d")
-    stats = get_today_intraday_trade_stats(ROOT / "logs", today_str)
+    kite = get_kite_client()
+    stats = get_today_intraday_trade_stats(ROOT / "logs", today_str, refresh_trade_state(kite, today_str))
 
     max_allowed_sl = args.max_sl_per_day  # Configurable circuit breaker threshold
     now_time = datetime.now().time()
@@ -961,12 +1012,11 @@ def main():
     print(f"   • Stop Losses Hit Today:       {stats['sl_hits']} / {max_allowed_sl} Max Before Circuit Breaker")
 
     if not args.force:
-        # Entry cutoff: backtest 19-Dec-2026 (559 trades) - entries from 13:00 lost money
-        # (Dec: 0/8 wins); cutting them lifted net from Rs70k to Rs130k and halved drawdown.
+        # Entry window: 5-year real-price backtest 25-Dec-2026 - only the 10:20 and 10:50 scans made money.
         if not rules.intraday_entry_allowed(now_time):
             print(f"\n⏹️ [ENTRY WINDOW] New intraday entries only from "
                   f"{rules.INTRADAY_ENTRY_START.strftime('%H:%M')} to before {rules.INTRADAY_ENTRY_CUTOFF.strftime('%H:%M')} IST "
-                  f"(1-year backtest: the 09:50 opening scan lost money). Open trades are still monitored.\n")
+                  f"(5-year backtest: the other scans lost money). Open trades are still monitored.\n")
             save_execution_log(args, [])
             return
 
@@ -1002,7 +1052,6 @@ def main():
     print(f"   • Max New Trades This Scan:    {scan_limit} trade(s)")
 
     candidates_input = []
-    kite = get_kite_client()
     nfo_instruments = get_nfo_instruments(kite)
 
     # ─── NEW: MARKET REGIME & VOLATILITY FILTERS ───
@@ -1056,6 +1105,12 @@ def main():
             if sym not in seen_syms:
                 seen_syms.add(sym)
                 combined.append(item)
+
+        combined = keep_strong_movers(kite, combined)
+        if not combined:
+            print(f"\nℹ️ No stock has moved {rules.INTRADAY_MIN_MOVE_PCT:g}% or more with a valid setup. No trade this scan.")
+            save_execution_log(args, [])
+            return
 
         # Apply Repeated Conviction Boost (+8 pts) if stock appeared in prior hourly scans today
         appearance_counts = get_today_symbol_appearance_counts(ROOT / "logs", today_str)
@@ -1137,10 +1192,7 @@ def main():
             adj_sl_risk = adj_c["sl_risk"]
 
             if not args.force:
-                t1_gain = max(round(adj_sl_risk * 1.35, 2), round(adj_c["entry_price"] * 0.14, 2))
-                t2_gain = max(round(adj_sl_risk * 2.35, 2), round(adj_c["entry_price"] * 0.24, 2))
-                adj_c["t1"] = round(adj_c["entry_price"] + t1_gain, 2)
-                adj_c["t2"] = round(adj_c["entry_price"] + t2_gain, 2)
+                adj_c["t1"], adj_c["t2"] = rules.intraday_targets(adj_c["entry_price"], adj_sl_risk)
                 adj_c["target_1"] = adj_c["t1"]
                 adj_c["target_2"] = adj_c["t2"]
 
@@ -1193,7 +1245,7 @@ Summary:
   • Candidates found: {len(results)}
   • SL Strategy: Powerful 4-Layer (prevents whipsaw!)
   • Risk method: 1% of account per trade (Lot-aware)
-  • Expected execution: 9:50 AM - 3:25 PM IST
+  • Entries: 10:20 and 10:50 scans; exits by 3:25 PM IST
     """)
 
 

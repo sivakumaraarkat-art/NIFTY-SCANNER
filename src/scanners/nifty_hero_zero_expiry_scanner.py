@@ -96,6 +96,10 @@ except ImportError:
         return 18.5
 
 
+class ScanProblem(RuntimeError):
+    """The market could not be read properly, so no contract may be picked or ordered."""
+
+
 def _stop_and_risk(ltp: float, qty: int) -> tuple[Optional[float], float]:
     """(stop, rupee risk). NIFTY runs without a stop (strategy_rules.HERO_ZERO_NO_STOP_INDICES):
     the risk is then the whole premium paid."""
@@ -177,12 +181,13 @@ def is_nifty_expiry_day(check_dt: Optional[datetime] = None, target_weekday: int
     return False
 
 
-def resolve_nifty_hero_zero_candidates(kite: Optional[Any], account_size: float = 500000.0, single_best: bool = True, lots: Optional[int] = None, verbose: bool = False, include_fallback_status: bool = False) -> Union[List[Dict[str, Any]], tuple[List[Dict[str, Any]], bool]]:
+def resolve_nifty_hero_zero_candidates(kite: Optional[Any], account_size: float = 500000.0, single_best: bool = True, lots: Optional[int] = None, verbose: bool = False, include_fallback_status: bool = False, strict: bool = False) -> Union[List[Dict[str, Any]], tuple[List[Dict[str, Any]], bool]]:
     """Resolve NIFTY Hero-Zero options, returning candidates by default.
 
     Set ``include_fallback_status`` for the internal ``(candidates, is_fallback)``
     result. Synthetic fallback candidates are marked non-tradable and are not
-    intended as live option recommendations.
+    intended as live option recommendations. ``strict`` (used by main) raises ScanProblem instead of
+    guessing when the NIFTY price, today's expiry or the option prices are missing.
     """
     spot_price = 22700.0
     day_open = 22700.0
@@ -196,6 +201,9 @@ def resolve_nifty_hero_zero_candidates(kite: Optional[Any], account_size: float 
                 day_open = float(q.get("ohlc", {}).get("open", spot_price))
         except Exception as e:
             print(f"⚠️ [KiteConnect] Could not fetch NSE:NIFTY 50 spot price: {e}")
+            quote = {}
+        if strict and not (quote.get("NSE:NIFTY 50", {}).get("last_price") and quote["NSE:NIFTY 50"].get("ohlc", {}).get("open")):
+            raise ScanProblem("Kite did not return the NIFTY price, so the market direction is unknown.")
 
     spot_change = spot_price - day_open
     instruments = get_nfo_instruments(kite)
@@ -203,20 +211,18 @@ def resolve_nifty_hero_zero_candidates(kite: Optional[Any], account_size: float 
     now_dt = datetime.now()
 
     # Dynamic target premium and window based on time of day:
-    # 2:00 PM - 2:59 PM: slightly higher premium window (₹12 - ₹55, target ~₹25, 2 Lots)
-    # 3:00 PM - 3:30 PM: peak gamma surge window (₹10 - ₹42, target ~₹20, 4 Lots)
+    # 2:00 PM - 2:59 PM: slightly higher premium window (₹12 - ₹55, target ~₹25)
+    # 3:00 PM - 3:30 PM: peak gamma surge window (₹10 - ₹42, target ~₹20)
     if now_dt.hour == 14:
         min_prem = 12.0
         max_prem = 55.0
         target_prem = 25.0
-        default_lots = 2
     else:
         min_prem = 10.0
         max_prem = 42.0
         target_prem = 20.0
-        default_lots = 4
 
-    selected_lots = lots if (lots is not None and lots > 0) else default_lots
+    selected_lots = lots if (lots is not None and lots > 0) else rules.hero_zero_slot(datetime.now())["lots"]
 
     # Find today's or nearest upcoming expiry Nifty options
     nifty_options = []
@@ -232,6 +238,8 @@ def resolve_nifty_hero_zero_candidates(kite: Optional[Any], account_size: float 
 
     if kite is not None and nifty_options:
         earliest_expiry = min(o["expiry"] for o in nifty_options)
+        if strict and earliest_expiry != today:
+            raise ScanProblem(f"Today's NIFTY expiry is not in Kite's contract list (nearest: {earliest_expiry:%d %b}).")
         expiry_opts = [o for o in nifty_options if o["expiry"] == earliest_expiry]
 
         tokens = [f"NFO:{o['tradingsymbol']}" for o in expiry_opts]
@@ -244,6 +252,9 @@ def resolve_nifty_hero_zero_candidates(kite: Optional[Any], account_size: float 
                     quotes.update(q)
             except Exception:
                 pass
+
+        if strict and len(quotes) < 0.8 * len(tokens):
+            raise ScanProblem(f"Kite returned prices for only {len(quotes)} of {len(tokens)} NIFTY options.")
 
         qualified_ce = []
         qualified_pe = []
@@ -415,6 +426,9 @@ def resolve_nifty_hero_zero_candidates(kite: Optional[Any], account_size: float 
                 "volume": best_pe.get("vol", 0),
             })
 
+    if strict and kite is not None and not nifty_options:
+        raise ScanProblem("Kite's NIFTY contract list is empty.")
+
     # Offline / Test Fallback
     if not candidates:
         is_fallback = True
@@ -564,7 +578,7 @@ def deploy_automated_nifty_gtt(kite: Any, candidate: Dict[str, Any]) -> Optional
 
         gtt_msg = hz_cards.render_gtt_placed("NIFTY", gtt_id, tradingsymbol, trigger_price, limit_price, qty,
                                              rec_lots, float(candidate["max_risk"]) if candidate.get("max_risk") is not None else None,
-                                             no_stop=candidate.get("no_stop") is True)
+                                             no_stop=candidate.get("no_stop") is True, exit_plan=candidate.get("exit_plan"))
         _send_hero_zero_tg(gtt_msg)
         return gtt_id
     except Exception as e:
@@ -575,7 +589,7 @@ def deploy_automated_nifty_gtt(kite: Any, candidate: Dict[str, Any]) -> Optional
 
 def should_deploy_gtt(args: argparse.Namespace) -> bool:
     """
-    Automated Zerodha GTT runs ONLY at 14:30 (02:30 PM) and 14:55 (02:55 PM) IST.
+    Automated Zerodha GTT runs ONLY at the strategy_rules.HERO_ZERO_NIFTY_SLOTS times (14:30 IST).
     All other scan timings (14:00, 15:00, 15:10, etc.) are strictly Telegram alerts only.
     """
     if args.no_gtt:
@@ -591,8 +605,8 @@ def should_deploy_gtt(args: argparse.Namespace) -> bool:
     if hour == 14 and 25 <= minute <= 35:
         return True
 
-    # Slot 2: 14:55 IST Window (14:50 - 15:00)
-    if hour == 14 and 50 <= minute <= 59:
+    # Slot 2: 15:00 IST Window (15:00 - 15:05), only when strategy_rules has a 15:00 slot (off since 25-Dec-2026)
+    if hour == 15 and minute <= 5 and "15:00" in rules.HERO_ZERO_NIFTY_SLOTS:
         return True
 
     return False
@@ -606,9 +620,9 @@ def main():
     parser.add_argument("--expiry-day", type=str, default="Tuesday", choices=["Tuesday", "Thursday"], help="NIFTY expiry day")
     parser.add_argument("--both", action="store_true", help="Send both CE and PE (strangle) instead of single best candidate")
     parser.add_argument("--dry-run", action="store_true", help="Print candidates locally without dispatching to Telegram")
-    parser.add_argument("--auto-gtt", action="store_true", help="Force GTT placement regardless of time window (default: 14:30 and 14:55 only)")
+    parser.add_argument("--auto-gtt", action="store_true", help="Force GTT placement regardless of time window (default: 14:30 only)")
     parser.add_argument("--no-gtt", action="store_true", help="Disable automatic Zerodha GTT placement")
-    parser.add_argument("--lots", type=int, default=None, help="Number of lots (default: 2 lots at 14:30, 2 lots at 14:55; 4 lots after 15:00)")
+    parser.add_argument("--lots", type=int, default=None, help="Number of lots (default: strategy_rules.HERO_ZERO_NIFTY_SLOTS)")
     parser.add_argument("--verbose", action="store_true", help="Print verbose filter diagnostics")
     args = parser.parse_args()
 
@@ -630,13 +644,22 @@ def main():
     print("==================================================================================")
 
     kite = get_kite_client()
-    candidates, is_fallback = resolve_nifty_hero_zero_candidates(
-        kite,
-        single_best=not args.both,
-        lots=args.lots,
-        verbose=args.verbose,
-        include_fallback_status=True,
-    )
+    try:
+        if kite is None:
+            raise ScanProblem("Could not connect to Zerodha Kite, so no prices were checked.")
+        candidates, is_fallback = resolve_nifty_hero_zero_candidates(
+            kite,
+            single_best=not args.both,
+            lots=args.lots,
+            verbose=args.verbose,
+            include_fallback_status=True,
+            strict=True,
+        )
+    except ScanProblem as problem:
+        print(f"❌ SCAN PROBLEM: {problem} No order placed.")
+        if not args.dry_run:
+            _send_hero_zero_tg(hz_cards.render_scan_failed("NIFTY", time_slot_label, str(problem)))
+        return
 
     if not candidates:
         print("⚠️ No qualified NIFTY Hero-Zero setups found.")
@@ -644,6 +667,8 @@ def main():
 
     gtt_id = None
     gtt_deployed = False
+    # Timed exit (hero_zero_timed_exit.py): only for trades this scan orders itself
+    exit_plan = rules.hero_zero_exit_plan(datetime.now()) if should_deploy_gtt(args) and not is_fallback else None
 
     if args.dry_run:
         print("\n=== [DRY RUN PREVIEW - NIFTY HERO ZERO] ===")
@@ -652,8 +677,16 @@ def main():
             print(f"#{i} {c['symbol']} {int(c['strike'])} {c['option_type']}{marker} | Sym: {c['option_symbol']} | Entry: {c['entry_price']} | SL: {c['sl']} | T1: {c['t1']} | T2: {c['t2']} | Catalyst: {c['sentiment_catalyst']}")
     elif is_fallback:
         print("⚠️ Synthetic fallback data only: Telegram alert and GTT suppressed; no tradable contract was resolved.")
+        early = datetime.now().hour == 14
+        _send_hero_zero_tg(hz_cards.render_no_setup("NIFTY", time_slot_label, 12 if early else 10, 55 if early else 42))
     else:
         print(f"\nDispatches Top {len(candidates)} NIFTY scan matches to @Nifty_stage10_paper_bot...")
+        if exit_plan:
+            first = candidates[0]
+            first["exit_plan"] = exit_plan
+            first["sl"], first["target"] = rules.hero_zero_exit_prices(exit_plan, first["ltp"], first["total_shares"])
+            first["no_stop"] = first["sl"] is None
+            first["max_risk"] = round((first["ltp"] - (first["sl"] or 0)) * first["total_shares"], 2)
         send_nifty_hero_zero_telegram_alert(candidates, time_label=time_slot_label)
 
         # AUTOMATED GTT DEPLOYMENT: Runs ONLY at configured expiry slots.
@@ -664,7 +697,7 @@ def main():
         else:
             print("ℹ️ Automated GTT: SKIPPED (not an enabled GTT time slot). Alert dispatched.")
 
-    log_dir = Path("logs")
+    log_dir = ROOT / "logs"                  # hero_zero_timed_exit.py reads this file to know what to sell
     log_dir.mkdir(exist_ok=True)
     log_file = log_dir / f"nifty_hero_zero_{datetime.now().strftime('%Y%m%d_%H%M%S')}.json"
     log_payload = {
@@ -672,6 +705,7 @@ def main():
         "time_slot": time_slot_label,
         "gtt_deployed": gtt_deployed,
         "gtt_id": gtt_id,
+        "exit_plan": exit_plan,
         "is_fallback": is_fallback,
         "candidates": candidates,
     }

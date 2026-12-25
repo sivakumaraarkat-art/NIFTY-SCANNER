@@ -194,6 +194,26 @@ def kite_minute_candles(kite: Optional[Any], symbol: str, token: Optional[int], 
     return candles
 
 
+def gtt_buy_prices(ltp: float) -> tuple[float, float]:
+    """(trigger, limit) of the NIFTY buy GTT; same sums as deploy_automated_nifty_gtt (a test compares them)."""
+    trigger = round(ltp + max(0.50, round(ltp * 0.05, 1)), 1)
+    return trigger, round(trigger + max(1.50, round(trigger * 0.08, 1)), 1)
+
+
+def gtt_fill(candles: List[Dict[str, Any]], trigger: float, limit: float) -> tuple[Optional[int], float]:
+    """(candle index, price) of the buy, or (None, 0): the limit order goes in at the trigger and then rests."""
+    triggered = False
+    for i, cd in enumerate(candles):
+        o, h, l = float(cd["open"]), float(cd["high"]), float(cd["low"])
+        if not triggered and h >= trigger:
+            triggered = True
+            if max(trigger, o) <= limit:
+                return i, round(max(trigger, o), 2)
+        elif triggered and l <= limit:
+            return i, round(min(limit, max(l, o)), 2)
+    return None, 0.0
+
+
 def evaluate_candidate_performance(
     c: Dict[str, Any],
     kite: Optional[Any],
@@ -205,6 +225,8 @@ def evaluate_candidate_performance(
     The fill sentinel sells the WHOLE position at Target 1 (2x) with one GTT; Target 2 (4x) is only
     tracked. A stop (-50%) applies only when the alert carried one: NIFTY alerts run without a stop
     (strategy_rules.HERO_ZERO_NO_STOP_INDICES) and otherwise settle at expiry.
+    An alert whose buy GTT was placed (``_gtt``) counts only from the minute that order would have filled, at
+    that price; if the premium never reached the trigger there was no trade (22-Dec-2026, 25400 PE).
       - Stop and target in the same minute: a red candle counts as the stop, a green one as the target.
     """
     sym = c.get("symbol", "SENSEX")
@@ -247,16 +269,32 @@ def evaluate_candidate_performance(
                 inst_token = m.get("instrument_token")
                 opt_sym = m.get("tradingsymbol", opt_sym)
 
-    # Candles from 5 minutes before the alert (session times only) to 15:30, from Zerodha Kite / the same-day cache
-    from_dt = _naive(scan_time) - timedelta(minutes=5)
+    # Candles after the alert only: the minute it was sent in is left out because part of it is older than the alert
+    from_dt = _naive(scan_time).replace(second=0, microsecond=0) + timedelta(minutes=1)
     if from_dt.time() >= datetime.strptime("15:29", "%H:%M").time():
         from_dt = from_dt.replace(hour=14, minute=0)
     candles = kite_minute_candles(kite, opt_sym, inst_token, scan_time.date(), from_dt)
     candles_count = len(candles)
+    not_bought, sold_time = False, None
+    plan = c.get("exit_plan")
+    at_time = lambda cd: (cd["date"] if isinstance(cd["date"], datetime) else datetime.fromisoformat(str(cd["date"]))).strftime("%H:%M")  # noqa: E731
+    after_sale = [cd for cd in candles if at_time(cd) >= plan["sell_at"]] if plan else []
+    if plan:                                     # unfilled buys are cancelled at the final sale
+        candles = [cd for cd in candles if at_time(cd) < plan["sell_at"]] or candles
+    if c.get("_gtt") and candles:
+        trigger, limit = gtt_buy_prices(entry_price)
+        at, price = gtt_fill(candles, trigger, limit)
+        if at is None:
+            not_bought = True
+        else:
+            candles, entry_price = candles[at:], price
+            t1, t2 = round(price * 2.0, 2), round(price * 4.0, 2)
+            sl = None if no_stop else round(price * 0.50, 2)
+            peak_high = min_low = settlement_price = price
 
     have_quote = False
     # Fallback to quote if no historical candles available
-    if not candles and kite is not None:
+    if not candles and kite is not None and not plan:
         try:
             exch = "BFO" if sym == "SENSEX" else "NFO"
             q_res = kite.quote([f"{exch}:{opt_sym}"])
@@ -275,7 +313,42 @@ def evaluate_candidate_performance(
             pass
 
     pnl = 0.0
-    if candles:
+    if not_bought:
+        peak_high = max(float(cd["high"]) for cd in candles)
+        min_low = min(float(cd["low"]) for cd in candles)
+        settlement_price = float(candles[-1].get("close", 0.05))
+        outcome = f"NOT BOUGHT: never reached the {trigger:.2f} buy trigger"
+        status_icon = "⚪"
+    elif candles and plan:
+        # hero_zero_timed_exit.py: sold at check_at if below the buy price, everything else at sell_at
+        check = next((cd for cd in candles if at_time(cd) >= plan["check_at"]), None) if plan.get("check_at") else None
+        bought_before = bool(check) and at_time(candles[0]) < plan["check_at"]
+        cut = bought_before and float(check["open"]) < entry_price
+        gtt = None                               # stop/target GTT, on Zerodha about 2 minutes after the fill; the stop wins a tie
+        for i, cd in enumerate((candles[:candles.index(check)] if cut else candles) if plan.get("stop_rs") else []):
+            low_x, high_x = rules.hero_zero_exit_prices(plan, entry_price, tot_qty)
+            low_x = low_x or -1.0
+            if i >= 2 and (float(cd["low"]) <= low_x or float(cd["high"]) >= high_x):
+                stopped = float(cd["low"]) <= low_x
+                gtt = (i, min(float(cd["open"]), low_x) if stopped else max(float(cd["open"]), high_x), stopped)
+                break
+        if gtt:
+            sold_time, settlement_price = at_time(candles[gtt[0]]), gtt[1]
+            sl_hit, t1_hit = gtt[2], not gtt[2]
+            candles = candles[:gtt[0] + 1]
+        elif cut:
+            sold_time, settlement_price = at_time(check), float(check["open"])
+            candles = candles[:candles.index(check)]
+        elif after_sale:
+            sold_time, settlement_price = at_time(after_sale[0]), float(after_sale[0]["open"])
+        else:
+            sold_time, settlement_price = at_time(candles[-1]), float(candles[-1]["close"])
+        peak_high = max([entry_price] + [float(cd["high"]) for cd in candles])
+        min_low = min([entry_price] + [float(cd["low"]) for cd in candles])
+        pnl = (settlement_price - entry_price) * tot_qty
+        outcome = f"SOLD {settlement_price:.2f} at {sold_time}" + (" (stop)" if sl_hit else " (target)" if t1_hit else "")
+        status_icon = "✅" if pnl > 0 else "📉"
+    elif candles:
         settlement_price = float(candles[-1].get("close", 0.05))
         state = "OPEN"
         for cd in candles:
@@ -369,6 +442,8 @@ def evaluate_candidate_performance(
         "pnl": round(pnl, 2),
         "pnl_pct": pnl_pct,
         "no_data": not candles and not have_quote,
+        "not_bought": not_bought,
+        "sold_time": sold_time,
     }
 
 
@@ -475,7 +550,8 @@ def load_day_alerts(index: str, target_date: date) -> List[Dict[str, Any]]:
         for c in data.get("candidates", []):
             sym = c.get("option_symbol")
             if sym and sym not in seen:
-                seen[sym] = dict(c, _alert_time=at, _gtt=bool(data.get("gtt_deployed")))
+                seen[sym] = dict(c, _alert_time=at, _gtt=bool(data.get("gtt_deployed")),
+                                 exit_plan=data.get("exit_plan"))
     return sorted(seen.values(), key=lambda c: c["_alert_time"])
 
 

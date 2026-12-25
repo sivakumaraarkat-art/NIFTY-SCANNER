@@ -16,6 +16,14 @@ def _num(v) -> str:
         return "—"
 
 
+def _plan_text(plan: Dict[str, Any]) -> str:
+    first = f"Sold at {plan['check_at']} if it is below the buy price; otherwise sold" if plan.get("check_at") else "Sold"
+    if not plan.get("stop_rs"):
+        return f"No stop, no target. {first} at {plan['sell_at']}, automatically."
+    return (f"After the buy fills, a GTT for a ₹{plan['stop_rs']:,.0f} loss limit and a ₹{plan['target_rs']:,.0f} profit target goes to Zerodha. "
+            f"{first} at {plan['sell_at']}, automatically.")
+
+
 def render_scan(index: str, candidates: List[Dict[str, Any]], time_label: str,
                 budget: Optional[float] = None, alert_only: bool = False) -> str:
     synthetic = any(c.get("is_tradable") is False or c.get("is_fallback") is True for c in candidates)
@@ -39,13 +47,16 @@ def render_scan(index: str, candidates: List[Dict[str, Any]], time_label: str,
         extra = []
         if c.get("sentiment_catalyst"):
             extra.append(ui.line("Why", ui.esc(c["sentiment_catalyst"])))
-        if no_stop:
+        plan = c.get("exit_plan")
+        if plan:
+            extra.append(ui.note(_plan_text(plan)))
+        elif no_stop:
             extra.append(ui.note("No stop: sell the whole position at Target 1 (2×) or hold to the expiry settlement."))
         if c.get("is_tradable") is False:
             extra.append(ui.banner("not tradable"))
         cards.append(ui.option_card(f"{i} · {index} {int(float(c.get('strike', 0)))} {opt}",
                                     "🟢" if opt == "CE" else "🔴", facts, entry, sl,
-                                    float(c.get("t1", 0)), float(c.get("t2", 0)) or None, sizing, extra))
+                                    float(c.get("target") or 0) if plan else float(c.get("t1", 0)), None if plan else float(c.get("t2", 0)) or None, sizing, extra))
     closing = [ui.note("Lottery-style expiry trade: the premium can go to zero. Levels are illustrative; "
                        "check the live contract and liquidity first."),
                ui.footer("scan match, not advice")]
@@ -73,7 +84,7 @@ def render_scan_failed(index: str, time_label: str, reason: str) -> str:
 
 
 def render_gtt_placed(index: str, gtt_id, symbol: str, trigger: float, limit: float, qty: int, lots,
-                      loss_at_stop: Optional[float] = None, no_stop: bool = False) -> str:
+                      loss_at_stop: Optional[float] = None, no_stop: bool = False, exit_plan: Optional[Dict[str, Any]] = None) -> str:
     rows = [("GTT id", str(gtt_id)), ("Buy above", ui.rupees(trigger)), ("Limit", ui.rupees(limit)),
             ("Quantity", f"{qty} ({lots} lots)"), ("Order value", ui.rupees(qty * limit, 0))]
     if no_stop:
@@ -82,7 +93,8 @@ def render_gtt_placed(index: str, gtt_id, symbol: str, trigger: float, limit: fl
         rows.append(("Loss at stop", ui.rupees(loss_at_stop, 0)))
     return ui.join(ui.header("✅", f"{index} GTT placed on Zerodha", ui.short_contract(symbol)),
                    ui.RULE, ui.kv(rows),
-                   ui.note("Live order: it buys automatically if the premium trades above the trigger."),
+                   ui.note("Live order: it buys automatically if the premium trades above the trigger."
+                           + (" " + _plan_text(exit_plan) if exit_plan else "")),
                    ui.footer())
 
 
@@ -92,11 +104,54 @@ def render_gtt_failed(index: str, error: Any) -> str:
                    ui.note("No order is live. Place it by hand if you still want the trade."), ui.footer())
 
 
+def _exit_card(icon: str, title: str, sym: str, sub: str, rows, *notes: str) -> str:
+    return ui.join(ui.header(icon, f"{title} · {ui.short_contract(sym)}", sub), ui.RULE, ui.kv(rows) if rows else "", *notes, ui.footer())
+
+
+def render_timed_exit_sold(sym: str, qty: int, avg: float, px: float, phase: str) -> str:
+    pnl = (px - avg) * qty
+    why = {"check": "It was below the buy price at 15:00.", "stop": "It was already below the stop, so it was sold at once.",
+           "early": "Sold before the clock sale: by its stop/target GTT, or by you."}.get(phase, "The 15:20 sale.")
+    return _exit_card(ui.tone(pnl), "Hero-Zero sold", sym, f"{qty} @ ₹{px:,.2f}",
+                      [("Bought", ui.rupees(avg)), ("Sold", ui.rupees(px)), ("P&L before charges", ui.rupees(pnl, 0, signed=True))], ui.note(why))
+
+
+def render_target_not_set(sym: str, qty: int, avg: float, target: float, error: Any) -> str:
+    return _exit_card("⚠️", "Hero-Zero target GTT not placed", sym, f"{qty} @ ₹{avg:,.2f}", [("Wanted target", ui.rupees(target))],
+                      f"<code>{ui.esc(ui._redact(error))[:300]}</code>", ui.note("It tries again in 2 minutes. The sale at 15:20 still runs."))
+
+
+def render_timed_oco(sym: str, qty: int, avg: float, sl: Optional[float], target: float, gid, check: bool) -> str:
+    return _exit_card("🛡️", "Hero-Zero bought · " + ("stop + target set" if sl else "target set"), sym, f"{qty} @ ₹{avg:,.2f}",
+                      [("Stop", ui.rupees(sl) if sl else "not needed: the whole premium is within the limit"), ("Target", ui.rupees(target)), ("GTT", f"#{gid}"),
+                       ("Loss at stop" if sl else "Most you can lose", ui.rupees((avg - (sl or 0)) * qty, 0))],
+                      ui.note(("Also sold at 15:00 if below the buy price, otherwise" if check else "If neither is hit, it is sold") + " at 15:20."))
+
+
+def render_timed_exit_kept(sym: str, qty: int, avg: float, last: float) -> str:
+    return _exit_card("⏳", "Hero-Zero kept", sym, f"{qty} @ ₹{avg:,.2f}", [("Bought", ui.rupees(avg)), ("Now", ui.rupees(last))],
+                      ui.note("At or above the buy price at 15:00, so it stays open. It is sold at 15:20."))
+
+
+def render_timed_exit_worthless(sym: str, qty: int, avg: float, last: float) -> str:
+    return _exit_card("⚪", "Hero-Zero left to expire", sym, f"{qty} @ ₹{avg:,.2f}", [("Bought", ui.rupees(avg)), ("Now", ui.rupees(last))],
+                      ui.note("Selling would cost more in charges than it brings in."))
+
+
+def render_timed_exit_failed(sym: str, qty: int, reason: str) -> str:
+    return _exit_card("🚨", "HERO-ZERO NOT SOLD", sym, f"{qty} still open" if qty else "sale could not run", [],
+                      f"<code>{ui.esc(reason)}</code>", ui.banner("Open Kite now: check this position and its orders, and sell by hand if needed."))
+
+
 def _paper_code(e: Dict[str, Any]) -> str:
     if e.get("no_data"):
         return "no price data"
+    if e.get("not_bought"):
+        return "not bought, trigger not reached"
     if e.get("t2_hit"):
         return f"T2 {e.get('t2_time') or ''}"
+    if e.get("sold_time"):
+        return ("stop " if e.get("sl_hit") else "target " if e.get("t1_hit") else "sold ") + e["sold_time"]
     if e.get("t1_hit"):
         return f"T1 {e.get('t1_time') or ''}" + (" → cost" if e.get("runner_be_hit") else "")
     if e.get("sl_hit"):
@@ -127,7 +182,7 @@ def render_summary(index: str, evaluations: List[Dict[str, Any]], day_label: str
         pnl = sum(float(e.get("pnl", 0)) for e in paper)
         rows = []
         for e in paper:
-            amt = None if e.get("no_data") else float(e.get("pnl", 0))
+            amt = None if e.get("no_data") or e.get("not_bought") else float(e.get("pnl", 0))
             rows.append(ui.trade_line(amt, e.get("option_symbol", "?"),
                                       f"alert {e.get('alert_time', '?')} @ {float(e.get('entry_price', 0)):.2f} · {_paper_code(e).strip()}", amt))
         blocks.append(ui.join("<b>📝 Alerts graded on paper</b>" + ("  <i>(not filled)</i>" if live else ""),
@@ -139,6 +194,7 @@ def render_summary(index: str, evaluations: List[Dict[str, Any]], day_label: str
     return ui.join(ui.header(ui.tone(headline), f"{index} Hero-Zero · 15:50 result", sub),
                    ui.RULE, f"\n{ui.THIN}\n".join(blocks), ui.RULE,
                    ui.note("Real trades use Zerodha's executed orders: sold shares at the sale price, the rest at the last "
-                           "15:30 price, net of charges. Paper alerts use 1-minute candles from each alert's own price: "
-                           "half at 2×, the rest trailed to cost, before charges."),
+                           "15:30 price, net of charges. Paper alerts use 1-minute candles after the alert (or after the "
+                           "buy GTT would have filled), before charges. NIFTY: stop ₹3,000, target ₹20,000, sold at 15:00 if below the buy price, else 15:20. "
+                           "Older alerts: all sold at 2×, else the stop or 15:30 price."),
                    ui.footer())

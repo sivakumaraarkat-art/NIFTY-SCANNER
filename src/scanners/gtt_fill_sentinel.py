@@ -6,11 +6,14 @@ Adds an exit GTT to new buys that came from THIS SYSTEM'S alerts, and leaves the
 Since 21-Dec-2026 (a long-term ASHOKLEY buy had been given a -3.5% / +10% GTT):
 1. A new position is matched to a recent alert for that exact stock or option contract
    (swing, weekly breakout, BTST, intraday options, Hero-Zero; see find_system_alert).
+   NIFTY Hero-Zero trades bought by the scanner's own GTT get a stop/target OCO in rupees (strategy_rules); hero_zero_timed_exit.py
+   removes it and sells by the clock at 15:00 / 15:20.
 2. Match    -> exit GTT with that alert's own stop and target, plus a Telegram message.
 3. No match -> no GTT. One Telegram message says so, so the trader can decide.
 4. MIS      -> never a GTT: Zerodha GTTs cannot close MIS, and an NRML sell could open a short.
 5. Hero-Zero position closed by hand -> the exit GTT this script placed is cancelled, because it could
    otherwise sell contracts no longer held (a short). GTTs the trader placed are never touched.
+6. A stop GTT this script placed is gone while the shares are still held -> one Telegram warning. No order.
 
 Usage:
     python src/scanners/gtt_fill_sentinel.py --test
@@ -41,6 +44,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from telegram_alerts import tg_ui as ui  # noqa: E402
 from src.scanners import strategy_rules as rules  # noqa: E402
+from src.scanners import hero_zero_timed_exit as timed_exit  # noqa: E402
+from telegram_alerts import hero_zero_cards as hz_cards  # noqa: E402
 
 STATE_FILE = ROOT / "database" / "gtt_sentinel_state.json"
 
@@ -381,6 +386,53 @@ def cancel_orphaned_hero_zero_exits(kite, positions, gtts, state):
         send_telegram(render_exit_cancelled(sym, gid))
 
 
+def render_stop_gone(sym, qty, sl, gid):
+    return ui.join(
+        ui.header("🚨", f"STOP NO LONGER ACTIVE · {ui.short_contract(sym)}", f"{qty} still held"),
+        ui.RULE,
+        ui.kv([("GTT", f"#{gid}"), ("Stop was", f"₹{float(sl):,.2f}")]),
+        ui.note("The system's stop is gone but no matching sale shows. It may have triggered without filling, "
+                "or been deleted. If you deleted it yourself, ignore this."),
+        ui.banner("Check Orders in Kite and set a stop by hand if you need one."),
+        ui.footer())
+
+
+def warn_missing_stops(kite, positions, gtts, state, now, hero_zero_only=False):
+    """Warn once when a stop GTT placed here is no longer active but the quantity was not sold.
+
+    Only GTTs seen active by this check count, with the holding saved at that time as the baseline. The
+    warning waits for a second run so an order that is just filling is not reported. Never places an order."""
+    active = {str(g.get("id")) for g in gtts if str(g.get("status", "")).lower() == "active"}
+    today, holdings = now.date().isoformat(), None
+    for sym, rec in state.get("attached_ocos", {}).items():
+        if rec.get("sl") is None or rec.get("stop_check_done") or (hero_zero_only and not is_hero_zero_option(sym)):
+            continue
+        is_active = str(rec.get("trigger_id")) in active
+        if (is_active and rec.get("seen_active") == today) or (not is_active and not rec.get("seen_active")):
+            continue
+        if holdings is None:
+            try:
+                holdings = kite.holdings()
+            except Exception as ex:
+                print(f"⚠️ Stop check skipped: holdings not available ({type(ex).__name__})")
+                return
+        net = sum(p.get("quantity") or 0 for p in positions if p.get("tradingsymbol") == sym)
+        held = max(net, 0) + sum((h.get("quantity") or 0) + (h.get("t1_quantity") or 0)
+                                 for h in holdings if h.get("tradingsymbol") == sym)
+        if is_active:
+            rec.update(seen_active=today, held=held)
+            rec.pop("missing_since", None)
+        elif held <= 0 or max(rec.get("held", held) - held, -net) >= rec["qty"]:
+            rec["stop_check_done"] = "sold"
+        elif not rec.get("missing_since"):
+            rec["missing_since"] = now.isoformat()
+        else:
+            print(f"\n🚨 STOP GONE for {sym}: GTT #{rec.get('trigger_id')} is not active, {held} still held.")
+            if send_telegram(render_stop_gone(sym, held, rec["sl"], rec.get("trigger_id"))) is not False:
+                rec["stop_check_done"] = "warned"
+        save_state(state)
+
+
 def check_and_attach_oco(kite, verbose=False, hero_zero_only=False):
     state = load_state()
     attached = state.get("attached_ocos", {})
@@ -410,6 +462,10 @@ def check_and_attach_oco(kite, verbose=False, hero_zero_only=False):
         return
 
     cancel_orphaned_hero_zero_exits(kite, positions, gtts, state)
+    try:
+        warn_missing_stops(kite, positions, gtts, state, now, hero_zero_only)
+    except Exception as e:                       # a warning must never stop new buys being protected
+        print(f"⚠️ Stop check failed: {type(e).__name__}")
 
     active_symbols_with_oco = set()
     for g in gtts:
@@ -462,6 +518,10 @@ def check_and_attach_oco(kite, verbose=False, hero_zero_only=False):
 
         source = alert["source"]
         is_hero_zero = source == "Hero-Zero"
+        planned = timed_exit.planned_trades(LOG_DIR, now.date()).get(sym) if is_hero_zero and product == "NRML" else None
+        if planned and planned.get("stop_rs"):
+            attach_timed_oco(kite, sym, exchange, product, planned, positions, state, attached, now, notice_once)
+            continue
         t2 = None
         if is_hero_zero:
             sl, sl_limit, target, t2 = hero_zero_exit_levels(avg_price)
@@ -548,6 +608,49 @@ def check_and_attach_oco(kite, verbose=False, hero_zero_only=False):
         except Exception as ex:
             print(f"❌ Failed to attach OCO GTT for {sym}: {ui._redact(ex)}")
             send_telegram(render_oco_failed(sym, qty, avg_price, sl, target, ex))
+
+
+def attach_timed_oco(kite, sym, exchange, product, planned, positions, state, attached, now, notice_once):
+    """Stop + target GTT for what the NIFTY Hero-Zero scan itself bought; never for the trader's own lots."""
+    if now.strftime("%H:%M") >= rules.HERO_ZERO_SELL_AT:
+        return                                        # hero_zero_timed_exit.py is selling it now
+    try:
+        orders = kite.orders() or []
+        qty, avg, pending = timed_exit.holding(sym, planned["qty"], orders, positions)
+        if pending:
+            return                                    # a sell order is already working
+        if qty <= 0:
+            held = next(p for p in positions if p.get("tradingsymbol") == sym and p.get("product") == product)
+            notice_once(sym, exchange, held["quantity"], held.get("average_price", 0.0), product,
+                        "Your own buy: the Hero-Zero scan's order did not buy this, so nothing will sell it automatically.")
+            return
+        last, _bid = timed_exit.prices(kite, sym)
+    except Exception as ex:
+        print(f"⚠️ {sym}: could not prepare the stop/target GTT, trying again next run: {ui._redact(ex)}")
+        return
+    sl, target = rules.hero_zero_exit_prices(planned, avg, planned["qty"])
+    sl_limit = round(_tick_down(sl * 0.75), 2) if sl else None        # a deep limit still sells at the best bid; it only stops a fast fall skipping it
+    if sl and last <= sl:                                    # already under the stop: Zerodha refuses such a GTT, so sell now
+        sold, px, err = timed_exit.sell(kite, sym, qty, [], {str(o.get("order_id")) for o in orders})
+        send_telegram(hz_cards.render_timed_exit_failed(sym, qty - sold, err) if err
+                      else hz_cards.render_timed_exit_sold(sym, sold, avg, px, "stop"))
+        return
+    leg = {"transaction_type": kite.TRANSACTION_TYPE_SELL, "quantity": qty, "order_type": kite.ORDER_TYPE_LIMIT, "product": product}
+    try:
+        both = {"trigger_type": kite.GTT_TYPE_OCO, "trigger_values": [sl, target], "orders": [dict(leg, price=sl_limit), dict(leg, price=target)]}
+        only_target = {"trigger_type": kite.GTT_TYPE_SINGLE, "trigger_values": [target], "orders": [dict(leg, price=target)]}
+        gid = kite.place_gtt(tradingsymbol=sym, exchange=exchange, last_price=last, **(both if sl else only_target)).get("trigger_id")
+    except Exception as ex:
+        print(f"❌ Failed to attach OCO GTT for {sym}: {ui._redact(ex)}")
+        send_telegram(render_oco_failed(sym, qty, avg, sl, target, ex) if sl else hz_cards.render_target_not_set(sym, qty, avg, target, ex))
+        return
+    print(f"🎉 SUCCESS! OCO GTT #{gid} attached for {sym}: stop {sl}, target {target}")
+    # t2 marks it as a Hero-Zero exit, so a manual sale also removes the GTT (cancel_orphaned_hero_zero_exits)
+    attached[sym] = {"trigger_id": gid, "qty": qty, "avg_price": avg, "target": target, "sl": sl, "t2": target,
+                     "source": "Hero-Zero", "timestamp": now.isoformat()}
+    state["attached_ocos"] = attached
+    save_state(state)
+    send_telegram(hz_cards.render_timed_oco(sym, qty, avg, sl, target, gid, planned["check"]))
 
 
 def expiry_indices_today(now=None):

@@ -45,6 +45,7 @@ def run(monkeypatch, tmp_path):
     monkeypatch.setattr(scan, "_send_hero_zero_tg", lambda text: sent.append(text) or True)
     monkeypatch.setattr(scan, "get_nfo_instruments", lambda kite: options if kite else [])
     monkeypatch.setattr(scan, "ROOT", tmp_path)
+    monkeypatch.setattr(scan, "KITE_RETRY_SECONDS", 0)
 
     def go(kite, *flags):
         monkeypatch.setattr(scan, "get_kite_client", lambda: kite)

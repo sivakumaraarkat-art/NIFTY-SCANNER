@@ -84,7 +84,9 @@ def _send_hero_zero_tg(text: str) -> bool:
 
 try:
     from src.scanners.options_data_provider import get_kite_client, get_nfo_instruments
-except ImportError:
+except ImportError as _import_error:
+    print(f"⚠️ Kite client could not be loaded: {_import_error}")
+
     def get_kite_client():
         return None
 
@@ -123,6 +125,22 @@ def is_sensex_expiry_day(check_dt: Optional[datetime] = None, target_weekday: in
             return True
 
     return False
+
+
+KITE_CONNECT_TRIES = 3
+KITE_RETRY_SECONDS = 5.0
+
+
+def connect_kite() -> Optional[Any]:
+    """Kite client with a few tries: on 17-Dec-2026 three runs lost the connection and had no real prices."""
+    for attempt in range(1, KITE_CONNECT_TRIES + 1):
+        kite = get_kite_client()
+        if kite is not None:
+            return kite
+        print(f"⚠️ Kite not connected (try {attempt} of {KITE_CONNECT_TRIES}).")
+        if attempt < KITE_CONNECT_TRIES:
+            time.sleep(KITE_RETRY_SECONDS)
+    return None
 
 
 def _normalize_expiry(exp_val: Any) -> Optional[date]:
@@ -238,18 +256,27 @@ def resolve_sensex_hero_zero_candidates(
     day_high = spot_price
     day_low = spot_price
 
+    spot_ok = kite is None                      # offline mode keeps the placeholder price
     if kite is not None:
         try:
             quote = kite.quote(["BSE:SENSEX"])
             if "BSE:SENSEX" in quote:
                 q = quote["BSE:SENSEX"]
-                spot_price = float(q.get("last_price", spot_price))
+                live_spot = float(q.get("last_price") or 0.0)
+                spot_ok = live_spot > 0
+                spot_price = live_spot if spot_ok else spot_price
                 ohlc = q.get("ohlc", {}) or {}
                 day_open = float(ohlc.get("open", spot_price) or spot_price)
                 day_high = float(ohlc.get("high", spot_price) or spot_price)
                 day_low = float(ohlc.get("low", spot_price) or spot_price)
         except Exception as e:
             print(f"⚠️ [KiteConnect] Could not fetch BSE:SENSEX spot price: {e}")
+
+    if not spot_ok:                             # never rank strikes around a made-up index level
+        print("⚠️ No live SENSEX price: scan stopped.")
+        if quote_errors is not None:
+            quote_errors.append("NoSensexPrice")
+        return ([], False) if include_fallback_status else []
 
     spot_change = spot_price - day_open
     atm_strike = round(spot_price / 100.0) * 100.0
@@ -409,14 +436,9 @@ def resolve_sensex_hero_zero_candidates(
         for side_list, side_type in [(qualified_ce, "CE"), (qualified_pe, "PE")]:
             if not side_list:
                 continue
-            side_list.sort(
-                key=lambda x: (
-                    -x["quality_score"],
-                    -x["vol"],
-                    -x["oi"],
-                    abs(x["ltp"] - target_prem),
-                )
-            )
+            # Nearest strike in the premium band, as backtested. Scores cap at 99, so sorting by score and
+            # then volume used to pick far strikes (300-480 points away) on expiry afternoons.
+            side_list.sort(key=lambda x: (abs(float(x["strike"]) - spot_price), -x["vol"]))
             best = side_list[0]
             ltp = best["ltp"]
             lot_sz = int(best.get("lot_size", 20) or 20)
@@ -531,11 +553,10 @@ def resolve_sensex_hero_zero_candidates(
         cand_ce = next((c for c in candidates if c["option_type"] == "CE"), None)
         cand_pe = next((c for c in candidates if c["option_type"] == "PE"), None)
         if cand_ce and cand_pe:
-            ce_score = cand_ce["score"] + (5 if spot_change > 0 else 0)
-            pe_score = cand_pe["score"] + (5 if spot_change < 0 else 0)
-            if ce_score > pe_score:
+            # Side = where the index sits in the day's range, then its move from the open (as backtested).
+            if recent_direction > 0:
                 candidates = [cand_ce]
-            elif pe_score > ce_score:
+            elif recent_direction < 0:
                 candidates = [cand_pe]
             elif spot_change > 0:
                 candidates = [cand_ce]
@@ -692,7 +713,7 @@ def main() -> None:
     print("🤖 TELEGRAM BOT: @Nifty_stage10_paper_bot")
     print("==================================================================================")
 
-    kite = get_kite_client()
+    kite = connect_kite()
     atm_rows: List[Dict[str, Any]] = []
     quote_errors: List[str] = []
     candidates, is_fallback = resolve_sensex_hero_zero_candidates(

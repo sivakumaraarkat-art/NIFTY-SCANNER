@@ -243,7 +243,7 @@ def test_strong_signal_sends_one_atm_card_only():
 
 def test_weak_signal_sends_levels_and_says_why():
     text = cma.render_crude_signal(dict(BASE, tech_gap=60), "CRUDEOIL27JANFUT", 0.4, PLANS)
-    assert "BUY" not in text and "Weak signal" in text and "60 of 85" in text
+    assert "BUY" not in text and "NO NEW TRADE" in text and "weak signal" in text and "60 of 85" in text
     assert cma.card_plans(PLANS, "BULLISH", 60) == [] and len(cma.card_plans(PLANS, "BULLISH", 65)) == 1
 
 
@@ -258,3 +258,81 @@ def test_weak_signal_is_not_logged(tmp_path, monkeypatch):
 def test_payload_reports_tech_gap_without_pcr(run):
     p, _ = run(FakeKite(NOW.date(), NOW), NOW)
     assert 0 <= p["tech_gap"] <= 85 and p["strong_signal"] == (p["tech_gap"] > 60)
+
+
+# ── 23-Dec-2026: a run without a buy card says so clearly and shows the earlier card ──
+BEAR = dict(BASE, bias="BEARISH", future_ltp=7610, vwap=7673.6, ema9=7615.3, ema21=7630.4, ema50=7674.6, rsi14=60.4, tech_gap=55)
+CARD = {"tradingsymbol": "CRUDEOIL27JAN7600PE", "instrument_token": 9, "type": "PE", "strike": 7600.0, "ltp": 297.5,
+        "sl": 244.0, "t1": 371.9, "t2": 446.2, "barrels_per_lot": 100}
+
+
+class BarKite:
+    def __init__(self, bars):
+        self.bars = bars
+
+    def historical_data(self, *a):
+        if self.bars is None:
+            raise RuntimeError("down")
+        t = datetime(2026, 12, 23, 17, 31)
+        return [{"date": t + timedelta(minutes=i), "open": c, "high": h, "low": l, "close": c, "volume": 1}
+                for i, (h, l, c) in enumerate(self.bars)]
+
+
+def _open(bars):
+    sent = datetime(2026, 12, 23, 17, 30, 3, tzinfo=IST)
+    r = cma.review_card(BarKite(bars), CARD, sent, sent + timedelta(hours=2))
+    return cma.render_crude_signal(BEAR, "CRUDEOIL27JANFUT", -3.03, PLANS, open_cards=[r])
+
+
+def test_no_trade_names_the_disagreeing_indicator():
+    assert cma.against_signal(BEAR) == ["RSI 60"]
+    assert cma.against_signal(dict(BEAR, rsi14=50)) == ["RSI 50 (neutral)"]
+    assert cma.against_signal(dict(BEAR, rsi14=30)) == []
+    assert cma.against_signal(BASE) == []
+
+
+def test_no_trade_shows_earlier_card_still_open():
+    text = _open([(300, 290, 295), (299, 288, 291)])
+    assert "still open" in text and "₹291.0" in text and "₹650" in text and "SL ₹244.0" in text and "BUY" not in text
+
+
+def test_no_trade_shows_earlier_card_stopped_or_target_or_no_data():
+    assert "STOP LOSS at 17:31" in _open([(300, 240, 250)])
+    assert "TARGET at 17:32" in _open([(380, 290, 370), (450, 360, 440)])
+    assert "price not available" in _open(None)
+
+
+def test_neutral_says_no_new_trade():
+    assert "NO NEW TRADE" in cma.render_crude_signal(dict(BEAR, bias="NEUTRAL", tech_gap=0), "CRUDEOIL27JANFUT", 0, PLANS)
+
+
+def test_strong_and_levels_messages_have_no_no_trade_block():
+    assert "NO NEW TRADE" not in cma.render_crude_signal(dict(BASE, tech_gap=85), "CRUDEOIL27JANFUT", 0.4, PLANS)
+    assert "NO NEW TRADE" not in cma.render_crude_signal(BEAR, "CRUDEOIL27JANFUT", 0.4, PLANS, levels_only=True)
+
+
+def test_earlier_cards_never_breaks_the_alert(monkeypatch):
+    monkeypatch.setattr(cma, "load_alerts", lambda d: [{"sent_at": "bad", "cards": [CARD]}])
+    assert cma.earlier_cards(BarKite([]), "2026-12-23", NOW) == []
+
+
+class DayBarKite(FakeKite):
+    """22-Dec closed at 7848; 23-Dec ran 7513-7843. Near midnight Kite already reports 23-Dec's own close."""
+
+    def historical_data(self, token, frm, to, interval):
+        if interval != "day":
+            return super().historical_data(token, frm, to, interval)
+        return [{"date": datetime(2026, 12, 15, tzinfo=IST), "open": 7566, "high": 7928.0, "low": 7544.0, "close": 7848.0},
+                {"date": datetime(2026, 12, 16, tzinfo=IST), "open": 7836, "high": 7540.0, "low": 7440.0, "close": 7500.0}]
+
+
+def test_change_is_measured_from_the_previous_session(run):
+    p, _ = run(DayBarKite(NOW.date(), NOW), NOW, close=True)
+    assert p["future_change_pct"] == pytest.approx((7500 - 7848) / 7848 * 100, abs=0.01)
+
+
+def test_daytime_pivots_use_the_previous_session_and_close_mode_uses_today(run):
+    p, _ = run(DayBarKite(NOW.date(), NOW), NOW)
+    assert p["pivots"]["pivot"] == pytest.approx((7928 + 7544 + 7848) / 3, abs=0.1)
+    p, _ = run(DayBarKite(NOW.date(), NOW), NOW, close=True)
+    assert p["pivots"]["pivot"] == pytest.approx((7540 + 7440 + 7500) / 3, abs=0.1)

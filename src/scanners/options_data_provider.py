@@ -449,6 +449,10 @@ def get_kite_client(max_retries: int = 3, retry_delay: float = 1.0) -> Optional[
                     print(f"⚠️ [KiteConnect] Token validation failed (attempt {attempt+1}/{max_retries}): {e}")
                     time.sleep(retry_delay)
                     continue
+            elif attempt < max_retries - 1:      # timeout, rate limit or network fault: the token may be fine
+                print(f"⚠️ [KiteConnect] Connection failed (attempt {attempt+1}/{max_retries}): {type(e).__name__}")
+                time.sleep(retry_delay * (attempt + 1))
+                continue
             print(f"⚠️ [KiteConnect] Authentication check failed: {e}")
             return None
 
@@ -959,6 +963,11 @@ def resolve_option_candidate(
         print(f"⚠️ SKIPPED: {symbol} has financial results within {rules.RESULTS_AVOID_DAYS} days. Overnight gap risk.")
         return None
 
+    # Intraday stock options: a buyer pays the ask. The last trade can be minutes old (21-24 Dec-2026: up to 6.3% away),
+    # which put the entry, stop and targets of the paper trade at a price nobody could get.
+    if not is_btst and not is_index and not is_crude and not pre_open_mode:
+        option_ltp = ask_price
+
     iv = implied_volatility(option_ltp, spot_price, atm_strike, t_days_frac, r=0.07, opt_type=opt_type)
     delta, theta, vega = calculate_greeks(spot_price, atm_strike, t_days_frac, r=0.07, iv_pct=iv, opt_type=opt_type)
 
@@ -974,11 +983,8 @@ def resolve_option_candidate(
     sl_risk = sl_data["sl_risk"]
 
     if not is_btst:
-        # Intraday: T1 >= 1.35R (min +14.0%), T2 >= 2.35R (min +24.0%)
-        t1_gain = max(round(sl_risk * 1.35, 2), round(option_ltp * 0.14, 2))
-        t2_gain = max(round(sl_risk * 2.35, 2), round(option_ltp * 0.24, 2))
-        t1 = round(option_ltp + t1_gain, 2)
-        t2 = round(option_ltp + t2_gain, 2)
+        # Intraday: T1 >= 1.35R (min +14%); T2 from strategy_rules (4.7R, min +48%)
+        t1, t2 = rules.intraday_targets(option_ltp, sl_risk)
     else:
         # BTST Overnight: Calibrated R:R (not fixed %)
         # T1 >= 1.5R, T2 >= 2.5R with minimum % floors

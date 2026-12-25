@@ -230,6 +230,7 @@ class Rules:
     morning_cap: int = 5
     daily_cap: int = 10
     max_sl_per_day: int = 3
+    count_lag_min: int = 0           # 2 = closes seen by the monitor run 2 min before the scan (live until 25-Dec-2026)
     t1_r: float = 1.35
     t1_min_pct: float = 14.0
     t2_r: float = 2.35
@@ -357,12 +358,13 @@ def run(mk: Market, rules: Rules, expiries, days=None, record_candidates=False):
             if rules.skip_first_scan and si == 0:
                 continue
             # trades closed before this scan update state
-            n_sl = sum(1 for t in day_trades if t.reason == "SL_HIT" and t.exit_m < m)
-            open_now = {t.sym for t in day_trades if t.exit_m >= m}
-            open_opts = {f"{t.sym}{t.strike}{t.opt}" for t in day_trades if t.exit_m >= m}
-            success = {t.sym for t in day_trades if t.exit_m < m and t.reason in ("T1_HIT", "T2_HIT")}
-            loss = {t.sym for t in day_trades if t.exit_m < m and t.reason == "SL_HIT"}
-            loss_opts = {f"{t.sym}{t.strike}{t.opt}" for t in day_trades if t.exit_m < m and t.reason == "SL_HIT"}
+            seen = m - rules.count_lag_min
+            n_sl = sum(1 for t in day_trades if t.reason == "SL_HIT" and t.exit_m < seen)
+            open_now = {t.sym for t in day_trades if t.exit_m >= seen}
+            open_opts = {f"{t.sym}{t.strike}{t.opt}" for t in day_trades if t.exit_m >= seen}
+            success = {t.sym for t in day_trades if t.exit_m < seen and t.reason in ("T1_HIT", "T2_HIT")}
+            loss = {t.sym for t in day_trades if t.exit_m < seen and t.reason == "SL_HIT"}
+            loss_opts = {f"{t.sym}{t.strike}{t.opt}" for t in day_trades if t.exit_m < seen and t.reason == "SL_HIT"}
             count = len({f"{t.sym}{t.strike}{t.opt}" for t in day_trades})
             if n_sl >= rules.max_sl_per_day or count >= rules.daily_cap:
                 continue
