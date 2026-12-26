@@ -50,6 +50,7 @@ IST = datetime.now().astimezone().tzinfo
 _LAST_KITE_CALL_TS = 0.0
 _TOKEN_CACHE: Dict[str, Optional[int]] = {}
 _HIST_CACHE: Dict[Tuple[int, str], pd.DataFrame] = {}
+BTST_PENDING: List[str] = []        # BTST trades whose next session has not traded yet (counted next week)
 FETCH_FAILURES: List[str] = []      # downloads that still failed after every retry (shown in the report)
 
 
@@ -286,6 +287,40 @@ def grade_btst_candidate(c: Dict, bars: List[Dict], scan_day) -> Optional[Dict]:
     return {"exit_price": float(last["close"]), "exit_reason": "FLAT_1100", "exit_time": stamp(last), "exit_day": nxt}
 
 
+def btst_result_path(day) -> Path:
+    return SIGNAL_LOG_DIR / f"btst_result_{day.strftime('%Y%m%d')}.json"
+
+
+def load_saved_btst(day) -> Dict[str, Dict]:
+    """Grades saved by the 11:45 check on the sale day, keyed by contract. Needed because Kite drops
+    a contract after expiry, so it can no longer be priced on Saturday."""
+    try:
+        trades = json.loads(btst_result_path(day).read_text(encoding="utf-8")).get("trades", [])
+        return {t["tradingsymbol"]: t for t in trades}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {}
+
+
+def save_btst_grades(kite, scan_day: datetime) -> int:
+    """Grade the batch sent on `scan_day` and save it; returns how many trades are saved."""
+    trades = simulate_btst_day(kite, kite.instruments("NFO") + kite.instruments("BFO"), scan_day)
+    if trades:
+        path = btst_result_path(scan_day)
+        temp = path.with_suffix(".tmp")
+        temp.write_text(json.dumps({"scan_date": f"{scan_day:%Y-%m-%d}", "trades": trades}, indent=2), encoding="utf-8")
+        os.replace(temp, path)
+    return len(trades)
+
+
+def carried_btst_day(start_date: datetime) -> Optional[datetime]:
+    """The last BTST batch before the week. It is sold inside the week, so it belongs to it."""
+    for back in range(1, 11):
+        day = start_date - timedelta(days=back)
+        if (SIGNAL_LOG_DIR / f"btst_alert_batch_{day.strftime('%Y%m%d')}.json").exists():
+            return day
+    return None
+
+
 def simulate_btst_day(kite, instruments, date: datetime) -> List[Dict]:
     """Grade the BTST batch actually sent on `date` (logs/btst_alert_batch_YYYYMMDD.json) on the
     next session's real option minute candles, with the live exit rules (20-Dec-2026 rewrite;
@@ -299,9 +334,13 @@ def simulate_btst_day(kite, instruments, date: datetime) -> List[Dict]:
     except (OSError, ValueError):
         return []
     tokens = {i.get("tradingsymbol"): i.get("instrument_token") for i in instruments}
+    saved = load_saved_btst(date)
     trades = []
     for c in batch.get("selected_candidates", []) or []:
         opt_sym = str(c.get("option_symbol"))
+        if opt_sym in saved:
+            trades.append(saved[opt_sym])
+            continue
         token = c.get("instrument_token") or tokens.get(opt_sym)
         if not token:
             FETCH_FAILURES.append(f"{opt_sym} {date:%d-%b}: contract not found (expired?)")
@@ -314,7 +353,7 @@ def simulate_btst_day(kite, instruments, date: datetime) -> List[Dict]:
             continue
         res = grade_btst_candidate(c, bars or [], date.date())
         if res is None:
-            FETCH_FAILURES.append(f"{opt_sym} {date:%d-%b}: next session not traded yet")
+            BTST_PENDING.append(f"{opt_sym} {date:%d-%b}")
             continue
         entry = float(c.get("entry_price", c.get("ltp")))
         qty = int(c.get("recommended_qty", 1) or 1) * int(c.get("lot_size", 1) or 1)
@@ -326,6 +365,7 @@ def simulate_btst_day(kite, instruments, date: datetime) -> List[Dict]:
             "entry_price": round(entry, 2), "exit_price": round(res["exit_price"], 2),
             "exit_reason": res["exit_reason"], "entry_time": "15:00",
             "exit_time": f"{res['exit_day']:%d-%b} {res['exit_time']:%H:%M}",
+            "exit_date": f"{res['exit_day']:%Y-%m-%d}",
             "gross_pnl": round(gross, 2), "charges": round(charges, 2), "pnl": round(gross - charges, 2),
             "pnl_pct": round((res["exit_price"] - entry) / entry * 100, 2) if entry else 0.0,
             "max_risk": round((entry - float(c.get("powerful_sl", c.get("sl", 0)) or 0)) * qty, 2),
@@ -512,6 +552,8 @@ def generate_telegram_report(period_start: datetime, period_end: datetime,
         (ui.THIN + "\n<b>Weak symbols</b>\n" + "\n".join(flags)) if flags else "",
         ui.note(f"⚠️ {len(FETCH_FAILURES)} price downloads failed after retries: some trades may be missing.")
         if FETCH_FAILURES else "",
+        ui.note(f"🌙 {len(BTST_PENDING)} BTST trades are not sold yet: counted in next week's report.")
+        if BTST_PENDING else "",
         ui.footer("alerts actually sent · live exit rules · after charges, before slippage"))
 
 
@@ -630,9 +672,17 @@ def run_weekend_backtest(days_back: int = 5, test_thresholds_flag: bool = False,
     _TOKEN_CACHE.clear()
 
     FETCH_FAILURES.clear()
+    BTST_PENDING.clear()
 
     all_intraday_trades = []
     all_btst_trades = []
+
+    # BTST counts in the week it is sold: start with the batch carried over from the week before.
+    carried = carried_btst_day(start_date)
+    if carried:
+        all_btst_trades.extend(t for t in simulate_btst_day(kite, instruments, carried)
+                               if t["exit_date"] >= start_date.strftime("%Y-%m-%d"))
+        print(f"   BTST carried over: {len(all_btst_trades)} trades")
 
     # Simulate each trading day
     for trade_date in trading_days:
@@ -654,6 +704,12 @@ def run_weekend_backtest(days_back: int = 5, test_thresholds_flag: bool = False,
     all_trades = all_intraday_trades + all_btst_trades
     thresholds = [85, 86, 88, 90, 92]
     threshold_results = test_thresholds(all_trades, thresholds)
+
+    if BTST_PENDING:
+        print(f"   BTST not sold yet, counted next week: {', '.join(BTST_PENDING)}")
+
+    for failure in FETCH_FAILURES:
+        print(f"⚠️ Not graded, missing from the P&L: {failure}")
 
     # Generate reports
     print(f"\n{'='*60}")

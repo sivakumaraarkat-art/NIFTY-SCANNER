@@ -247,6 +247,20 @@ def generate_and_send_11am_report(log_dir=None, scan_date=None, *, dry_run=False
     return send_telegram_message(text)
 
 
+def save_grades_for_weekend(log_dir=None, scan_date=None) -> int:
+    """Save today's BTST results for Saturday's report (expired contracts cannot be priced later).
+    Never raises: the Telegram check above must not depend on it."""
+    try:
+        from src.scanners.weekend_backtest_engine import save_btst_grades
+        _, batch = load_batch(logs_directory(__file__, log_dir), scan_date, now_ist())
+        count = save_btst_grades(get_kite_client(), datetime.fromisoformat(batch["scan_date"]))
+        print(f"Saved {count}/{len(batch['selected_candidates'])} BTST results for the weekend report.")
+        return count
+    except Exception as exc:                                      # noqa: BLE001
+        print(f"BTST results not saved for the weekend report ({type(exc).__name__}: {exc}).")
+        return 0
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--log-dir", help="Shared BTST log directory (or BTST_LOG_DIR)")
@@ -255,4 +269,6 @@ if __name__ == "__main__":
     parser.add_argument("--offline", action="store_true", help="No broker or Telegram calls; prices N/A")
     args = parser.parse_args()
     ok = generate_and_send_11am_report(args.log_dir, args.scan_date, dry_run=args.dry_run, offline=args.offline)
+    if not (args.dry_run or args.offline):
+        save_grades_for_weekend(args.log_dir, args.scan_date)
     sys.exit(0 if ok else 2)
