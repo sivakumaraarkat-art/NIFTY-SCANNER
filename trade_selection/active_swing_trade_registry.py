@@ -146,9 +146,9 @@ def register_swing_candidates(
 
         entry = float(c.get("entry", 0.0))
         sl = float(c.get("stop_loss", 0.0))
-        t1 = float(c.get("target_1", entry * 1.06))
-        t2 = float(c.get("target_2", entry * 1.10))
-        t3 = float(c.get("target_3", entry * 1.15))
+        t1 = float(c.get("target_1") or entry * 1.06)
+        t2 = float(c.get("target_2") or entry * 1.10)
+        t3 = float(c.get("target_3") or entry * 1.15)
 
         if entry <= 0:
             continue
@@ -185,6 +185,11 @@ def register_swing_candidates(
             "peak_price": round(entry, 2),
             "trough_price": round(entry, 2),
         }
+
+        if c.get("plan"):                         # a plan without targets (27-Dec-2026)
+            record["plan"] = c["plan"]
+            if not c.get("target_1"):
+                record.update(dict.fromkeys(("target_1", "target_2", "target_3", "target_1_pct", "target_2_pct")))
 
         active_trades.append(record)
         active_symbols.add(symbol)

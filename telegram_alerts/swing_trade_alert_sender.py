@@ -157,6 +157,12 @@ def risk_reward_bar(entry: float, sl: float, t1: float, t2: float, width: int = 
     return "🟥" * pe + "🔵" + "🟩" * max(0, p1 - pe - 1) + "🎯" + "🟩" * max(0, width - p1 - 1) + "🏁"
 
 
+def _sell_by():
+    """Trading day 10, counted Mon-Fri like the exit checker."""
+    from trade_selection.active_swing_trade_registry import calculate_business_days_ahead
+    return calculate_business_days_ahead(ui.now_ist(), 10)
+
+
 def render_swing_card(i: int, c: dict) -> str:
     entry, sl = float(c["entry"]), float(c["stop_loss"])
     t1, t2, t3 = (float(c.get(k, 0) or 0) for k in ("target_1", "target_2", "target_3"))
@@ -164,6 +170,7 @@ def render_swing_card(i: int, c: dict) -> str:
     seg = c.get("cap_segment", "COMMODITY" if is_crude else "")
     qty = int(c.get("quantity", 1) or 1)
     rr = (t1 - entry) / (entry - sl) if entry > sl and t1 else 0
+    no_target = c.get("plan") == "STRONG_CALM_10D"
     facts = [_setup_name(c.get("setup", ""))] if c.get("setup") else []
     if seg and seg not in ("UNKNOWN", "COMMODITY"):
         facts.append(ui.plain(seg).lower() + " cap")
@@ -185,6 +192,8 @@ def render_swing_card(i: int, c: dict) -> str:
                                   ("🌙", "Target 3", t3, "1 month")):
         if tgt > entry:
             blocks.append(f"{icon} {name}   <b>{_px(tgt)}</b>  <i>{_pct(tgt, entry):+.1f}% · {when}</i>")
+    if no_target:
+        blocks.append(f"📅 Sell on        <b>{_sell_by():%a %d %b}</b>  <i>day 10, no target</i>")
     blocks.append(f"💼 <b>{ui.plural(qty, 'share')}</b> · {ui.rupees(float(c.get('capital_required', entry * qty)), 0)}"
                   f" · max loss {ui.rupees((entry - sl) * qty, 0)}"
                   + (" · <i>size capped</i>" if c.get("size_capped") else ""))
@@ -211,7 +220,9 @@ def render_swing_card(i: int, c: dict) -> str:
 
 def render_swing_scan(candidates: list[dict], settings, fii_dii_text: str = "",
                       notes: list[str] | None = None) -> str:
-    top = candidates[:5]
+    from trade_selection import strong_calm_plan
+    new_plan = candidates[0].get("plan") == strong_calm_plan.PLAN if candidates else strong_calm_plan.enabled()
+    top = candidates[:10 if new_plan else 5]
     cap = float(settings.initial_capital)
     cap_txt = f"₹{cap / 100000:g}L" if cap >= 100000 else ui.rupees(cap, 0)
     head = ["🎯 <b>SWING PICKS</b>",
@@ -224,7 +235,8 @@ def render_swing_scan(candidates: list[dict], settings, fii_dii_text: str = "",
         head.append("No new picks today.")
     cards = [render_swing_card(i, c) for i, c in enumerate(top, 1)]
     return ui.scan_message("\n".join(head), cards,
-                           [ui.note("📌 Half at 🎯, stop to entry +0.5%, rest rides to 🏁"),
+                           [ui.note("📌 Paper trades. Sell at the stop loss or on day 10, whichever is first" if new_plan
+                                    else "📌 Half at 🎯, stop to entry +0.5%, rest rides to 🏁"),
                             ui.footer("signals only, not advice")])
 
 

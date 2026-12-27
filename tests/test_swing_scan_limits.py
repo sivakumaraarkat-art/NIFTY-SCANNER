@@ -59,7 +59,8 @@ def scan(monkeypatch):
         }.items():
             monkeypatch.setattr(run, name, value)
         monkeypatch.delenv("CONTROLLED_SYMBOLS", raising=False)
-        for k, v in {"INITIAL_CAPITAL": "100000", "MINIMUM_CANDIDATE_SCORE": "80", "MAX_TOTAL_EXPOSURE": "1.0"}.items():
+        for k, v in {"INITIAL_CAPITAL": "100000", "MINIMUM_CANDIDATE_SCORE": "80", "MAX_TOTAL_EXPOSURE": "1.0",
+                     "SWING_PLAN": "old"}.items():
             monkeypatch.setenv(k, v)
         monkeypatch.setattr(sender, "resolve_telegram_credentials", lambda s: ("t", "c"))
         monkeypatch.setattr(sender, "fetch_daily_fii_dii_summary", lambda: {})
@@ -120,6 +121,11 @@ def test_stop_touched_during_the_day_sells_at_the_stop():
     assert stop_exit(98.0, 94.0, 94.5)[:2] == (True, 95.0)
 
 
-def test_missing_open_and_entry_day_keep_the_stop_price():
+def test_missing_open_keeps_the_stop_price():
     assert stop_exit(0, 94.0, 94.5)[1] == 95.0
-    assert stop_exit(92.0, 90.0, 91.0, days_ago=0)[1] == 95.0
+
+
+def test_entry_day_sells_at_the_current_price():
+    assert stop_exit(98.0, 90.0, 91.0, days_ago=0)[:2] == (True, 91.0)
+    assert stop_exit(98.0, 90.0, 95.0, days_ago=0)[:2] == (True, 95.0)
+    assert stop_exit(98.0, 90.0, 96.0, days_ago=0)[0] is False        # recovered above the stop by the check: still held

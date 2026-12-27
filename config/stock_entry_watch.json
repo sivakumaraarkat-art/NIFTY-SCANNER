@@ -1,0 +1,12 @@
+{
+  "valid_until": "2027-01-31",
+  "stocks": [
+    {"id": "AETHER", "name": "Aether Industries", "quote": "NSE:AETHER", "type": "dip", "entry": 1750, "max_buy": 1785, "sl": 1600, "t1": 1995, "t2": 2110, "qty": 5},
+    {"id": "NSE", "name": "NSE Ltd", "quote": "BSE:NSE", "type": "dip", "entry": 2400, "max_buy": 2448, "sl": 2250, "t1": 2590, "t2": 2745, "qty": 5},
+    {"id": "BSE", "name": "BSE Ltd", "quote": "NSE:BSE", "type": "dip", "entry": 4020, "max_buy": 4100, "sl": 3770, "t1": 4385, "t2": 4520, "qty": 3},
+    {"id": "VIYASH", "name": "Viyash Scientific", "quote": "NSE:VIYASH", "type": "breakout", "level": 238, "entry": 239, "max_buy": 244, "sl": 222, "t1": 259, "t2": 273, "qty": 50},
+    {"id": "LALITHAA", "name": "Lalithaa Jewellery", "quote": "NSE:LALITHAA", "type": "breakout", "level": 297, "entry": 299, "max_buy": 305, "sl": 267, "t1": 335, "t2": 372, "qty": 27},
+    {"id": "MVELECTRO", "name": "MV Electrosystems", "quote": "NSE:MVELECTRO", "type": "breakout", "level": 780, "entry": 785, "max_buy": 801, "sl": 710, "t1": 858, "t2": 945, "qty": 11,
+     "extra": "Also needs good December results: 45+ sets, operating profit, about 40 sets in January. Skip it if these are not met."}
+  ]
+}

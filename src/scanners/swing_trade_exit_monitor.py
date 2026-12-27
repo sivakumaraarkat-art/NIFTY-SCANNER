@@ -105,8 +105,10 @@ def evaluate_swing_exit(
     symbol = trade.get("symbol", "").upper()
     entry = float(trade.get("entry_price", 0.0))
     sl = float(trade.get("stop_loss", 0.0))
-    t1 = float(trade.get("target_1", entry * 1.06))
-    t2 = float(trade.get("target_2", entry * 1.10))
+    t1 = float(trade.get("target_1") or entry * 1.06)
+    t2 = float(trade.get("target_2") or entry * 1.10)
+    if trade.get("plan") == "STRONG_CALM_10D":          # this plan has no target: stop or day 10 only (27-Dec-2026)
+        t1 = t2 = float("inf")
     max_days = int(trade.get("max_holding_days", 10))
 
     ltp = quote_data.get("ltp", entry)
@@ -118,7 +120,11 @@ def evaluate_swing_exit(
 
     # A stop order cannot sell at the stop when the day opens below it: it sells at the open (23-Dec-2026).
     day_open = float(quote_data.get("open") or 0.0)
-    stop_fill = day_open if elapsed_trading_days > 0 and 0 < day_open < sl else sl
+    # On the entry day only the current price is checked, so a sale happens at that price (27-Dec-2026).
+    if elapsed_trading_days <= 0:
+        stop_fill = min(ltp, sl)
+    else:
+        stop_fill = day_open if 0 < day_open < sl else sl
 
     # 1. Emergency Crash Shield Check
     if check_emergency_news:

@@ -165,15 +165,15 @@ def test_p0_runner_break_even_protection_on_reversal():
     should_exit, exit_p, reason = evaluate_swing_exit(updated_active, quote, check_emergency_news=False)
     assert should_exit is True
     assert "BREAK-EVEN" in reason
-    assert exit_p == 5025.0
+    assert exit_p == 5010.0  # entry day: sold at the checked price
 
     # 3. Close remaining 1 share at break-even
     closed_final = close_swing_trade(trade_id, exit_p, reason)
-    assert closed_final["pnl_amount"] == 25.0  # (5025 - 5000) * 1 = +25 profit on second half!
+    assert closed_final["pnl_amount"] == 10.0  # (5010 - 5000) * 1: still a profit on the second half
 
-    # Combined trade: +300 on first half, +25 on second half = +325 total profit!
+    # Combined trade: +300 on first half, +10 on second half = +310 total profit
     all_closed = load_closed_trades()
-    assert sum(t["pnl_amount"] for t in all_closed) == 325.0
+    assert sum(t["pnl_amount"] for t in all_closed) == 310.0
 
 
 def test_p0_whipsaw_safe_stop_loss_ignores_intraday_wick_rebound():

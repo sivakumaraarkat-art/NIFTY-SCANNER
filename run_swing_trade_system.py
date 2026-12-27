@@ -16,6 +16,7 @@ Executes the complete swing trade screening pipeline:
 """
 
 import os
+from dataclasses import replace
 
 from configuration.swing_trade_settings import load_settings
 from zerodha_market_data.zerodha_connection import (
@@ -36,6 +37,7 @@ from trade_selection.swing_candidate_ranker import rank_trade_candidates
 from news_analysis.company_news_analyzer import enrich_candidates_with_news
 from telegram_alerts.swing_trade_alert_sender import send_swing_alerts
 from trade_selection.active_swing_trade_registry import load_active_trades, register_swing_candidates
+from trade_selection import strong_calm_plan
 from trade_selection.swing_scan_limits import fit_to_capital, tighten_for_bearish_market
 from stock_universe.controlled_stock_universe import (
     parse_controlled_symbols,
@@ -64,6 +66,11 @@ def build_controlled_candidate_universe(
 def main():
     settings = load_settings()
     print("STOCK SWING V1 - MASTER DRIVER\n")
+    new_plan = strong_calm_plan.enabled()
+    if new_plan:                      # needs about 270 candles, kept apart from the 220-day cache other scans use
+        settings = replace(settings, history_days=max(settings.history_days, strong_calm_plan.HISTORY_DAYS),
+                           data_cache_dir=settings.data_cache_dir / "strong_calm")
+        print("Plan: strong + calm, no target, 10 trading days (SWING_PLAN=old goes back to the old rules)")
 
     # ------------------------------------------------------------------
     # STAGE 1: CONFIGURATION
@@ -90,7 +97,7 @@ def main():
             n_pct = ((n_ltp - n_pc) / n_pc) * 100
             regime = "BULLISH 🚀" if (n_pct >= 0.25 and n_ltp >= n_open) else ("BEARISH ⚠️" if (n_pct <= -0.40 or n_ltp < n_open) else "CHOPPY / NEUTRAL ⚖️")
             print(f"[2.5/9] Market Regime: NIFTY 50 is {regime} ({n_pct:+.2f}%).")
-            if "BEARISH" in regime:
+            if "BEARISH" in regime and not new_plan:      # the new plan was tested without this rule
                 orig_score = settings.minimum_candidate_score
                 settings = tighten_for_bearish_market(settings)
                 notes.append(f"NIFTY is weak today, so only scores of {settings.minimum_candidate_score:g} or more pass")
@@ -178,6 +185,8 @@ def main():
     # ------------------------------------------------------------------
     # STAGE 6: STAGE 2 HISTORICAL LIQUIDITY VALIDATION
     # ------------------------------------------------------------------
+    if new_plan:
+        data = {symbol: strong_calm_plan.completed_candles(df) for symbol, df in data.items()}
     liquid_stocks = rank_liquid_stocks(
         market_data=data,
         minimum_average_traded_value=10_000_000,  # 1 Crore daily avg turnover
@@ -204,10 +213,15 @@ def main():
     # ------------------------------------------------------------------
     # STAGE 8: STRATEGY SETUP GENERATION & RANKING
     # ------------------------------------------------------------------
-    candidates = generate_setup_candidates(frames, settings)
+    if new_plan:
+        candidates = strong_calm_plan.select(data, strong_calm_plan.live_quotes(client, sorted(data)))
+    else:
+        candidates = generate_setup_candidates(frames, settings)
     print(f"[8/9] Initial setup candidates: {len(candidates)}")
 
     ranked = rank_trade_candidates(candidates, settings)
+    if new_plan:
+        ranked = strong_calm_plan.finish([c for c in ranked if c["quantity"] > 0])
     for candidate in ranked:
         symbol = str(candidate.get("symbol", "")).strip().upper()
         candidate["cap_segment"] = cap_by_symbol.get(symbol, "UNKNOWN")
@@ -258,7 +272,11 @@ def main():
     # STAGE 9: NOTIFICATIONS & ACTIVE 10-DAY SWING REGISTRY
     # ------------------------------------------------------------------
     limit = settings.initial_capital * settings.max_total_exposure
-    ranked, left_out = fit_to_capital(ranked, load_active_trades(), limit)
+    open_trades = load_active_trades()
+    if new_plan:
+        held = {str(t.get("symbol", "")).strip().upper() for t in open_trades}
+        ranked = [c for c in ranked if c["symbol"] not in held]
+    ranked, left_out = fit_to_capital(ranked, open_trades, limit)
     if left_out:
         print(f"      Total money limit (Rs{limit:,.0f}): left out {', '.join(c['symbol'] for c in left_out)}")
         notes.append(f"{len(left_out)} more left out: open trades already use the ₹{limit:,.0f} limit")

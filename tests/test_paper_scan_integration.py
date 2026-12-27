@@ -37,6 +37,7 @@ def test_controlled_paper_scan_preserves_cap_segments_and_signal_only(
     sent_candidates = []
 
     monkeypatch.setenv("CONTROLLED_SYMBOLS", "INFY,DIXON,UNMAPPED")
+    monkeypatch.setenv("SWING_PLAN", "old")
     monkeypatch.setattr(run_swing_trade_system, "load_settings", lambda: settings)
     monkeypatch.setattr(
         run_swing_trade_system, "create_zerodha_client", lambda settings: object()

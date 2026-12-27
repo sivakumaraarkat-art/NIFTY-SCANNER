@@ -131,7 +131,7 @@ def test_evaluate_exit_stop_loss_hit():
     should_exit, exit_p, reason = evaluate_swing_exit(trade, quote, check_emergency_news=False)
     assert should_exit is True
     assert "STOP LOSS" in reason
-    assert exit_p == 1735.0
+    assert exit_p == 1730.0  # entry day: sold at the checked price
 
 
 def test_evaluate_exit_10_day_time_horizon():
