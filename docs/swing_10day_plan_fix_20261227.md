@@ -32,3 +32,20 @@ Periods at 0.2%: 2010-16 +38,521 (PF 1.14); 2017-21 +51,763 (1.26, design data);
 Without the best 10 trades: +42,767. NIFTY rose from 5,607 (21-Feb-2012) to 25,280.
 Found: on the entry day the live exit checker records a stop at the stop price even when the 15:20 price is lower. It flattered the replay by
 Rs 8,981 over 28 trades; the figures above use the 15:20 (daily close) price instead. Fixed in the live checker on 27-Dec-2026 (user approved).
+
+## Same backtest on Fyers prices (27-Dec-2026)
+670 of 811 stocks available (141 missing, mostly delisted, merged or renamed). Fyers daily moves match NSE's: about 70 of 1.17 million stock-days differ by more than 2%.
+**Fyers' old volumes are wrong after splits/bonuses** (2014: YESBANK x0.20, TCS x0.50, JSWSTEEL x1.00 of traded volume while prices are adjusted), so
+turnover is far too low and such stocks drop out of the 100 most traded. First run, using Fyers volumes: +47,479, PF 1.07 (not valid).
+With NSE's true turnover for the 100-stock list and Fyers prices for everything else:
+
+| 0.2% slippage | Trades | Win | PF | Net Rs |
+|---|---:|---:|---:|---:|
+| 2010-16 | 523 | 47% | 1.17 | +45,077 |
+| 2017-21 | 419 | 48% | 1.26 | +53,038 |
+| 2022-26 | 424 | 44% | 1.01 | +2,954 |
+| All | 1,366 | 46% | 1.15 | +101,070 (worst fall -28,515) |
+
+NSE all stocks: +97,128, PF 1.14. NSE same 670 stocks: +85,444, PF 1.12; 1,234 trades identical. 0% slippage +168,105; 0.4% +34,034.
+Sensitivity: small random changes to the scores (sd 0.01) move the 16-year NSE profit between about +59,000 and +130,000 (5-95%), and 2022-26 between
+about -22,000 and +19,000 (profitable in 42% of runs): recent years are break-even, not a proven profit.
