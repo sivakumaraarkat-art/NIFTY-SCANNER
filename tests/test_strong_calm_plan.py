@@ -156,3 +156,10 @@ def test_no_picks_message_matches_the_plan(monkeypatch):
     monkeypatch.delenv("SWING_PLAN", raising=False)
     text = cards.render_swing_scan([], SETTINGS, notes=["limit used"])
     assert "No new picks today" in text and "Half at" not in text
+
+
+@pytest.mark.parametrize("reason,title", [("10-DAY TIME HORIZON REACHED ⏱️ (10d)", "SOLD ON DAY 10"), ("STOP LOSS TRIGGERED 🛑", "STOPPED OUT"),
+                                          ("TARGET 1 HIT (+5.5%+) 🎯", "TARGET HIT"), ("EMERGENCY EXIT: fraud", "EMERGENCY EXIT: FRAUD")])
+def test_exit_titles(reason, title):
+    t = {"symbol": "X", "entry_price": 100, "exit_price": 104, "quantity": 5, "pnl_amount": 20, "return_pct": 4, "holding_days": 10, "exit_reason": reason}
+    assert title in cards.render_exit(t) and "HORIZON" not in cards.render_exit(t)

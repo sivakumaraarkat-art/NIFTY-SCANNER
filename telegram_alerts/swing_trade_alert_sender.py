@@ -276,6 +276,7 @@ def render_exit(t: dict) -> str:
     good = pnl > 0
     reason = str(t.get("exit_reason", "")).upper()
     title = ("TARGET HIT" if "TARGET" in reason else "STOPPED OUT" if "STOP" in reason
+             else f"SOLD ON DAY {days}" if "TIME HORIZON" in reason
              else ui.plain(t.get("exit_reason", "EXIT")).upper())
     capital = float(t.get("capital_allocated") or entry * qty)
     return ui.join(
