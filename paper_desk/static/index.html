@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Paper Desk · NIFTY & SENSEX</title>
+<link rel="stylesheet" href="/app.css">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%23191919'/><path d='M6 22l6-7 5 4 9-11' stroke='%23338ced' stroke-width='3' fill='none' stroke-linecap='round' stroke-linejoin='round'/></svg>">
+</head>
+<body>
+<div class="orbs" aria-hidden="true"><span></span><span></span><span></span></div>
+
+<header class="top">
+  <div class="brand">
+    <svg viewBox="0 0 32 32" width="30" height="30" aria-hidden="true"><rect width="32" height="32" rx="9" fill="#1d1d1d"/><path d="M6 22l6-7 5 4 9-11" stroke="#338ced" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    <div><b>Paper Desk</b><small>NSE · BSE options · V16 + Hero Zero</small></div>
+  </div>
+  <nav class="tabs" role="tablist">
+    <button role="tab" data-tab="dashboard" class="active">Dashboard</button>
+    <button role="tab" data-tab="chain">Option Chain</button>
+    <button role="tab" data-tab="paper">Paper Test</button>
+    <button role="tab" data-tab="log">Trade Log</button>
+    <button role="tab" data-tab="connect">Kite Connect</button>
+    <span class="tab-ink" aria-hidden="true"></span>
+  </nav>
+  <div class="status">
+    <span class="pill" id="modePill">—</span>
+    <span class="live-dot" id="liveDot" title="Stream"></span>
+    <span class="clock" id="clock">--:--:--</span>
+  </div>
+</header>
+
+<div class="banner hidden" id="banner"></div>
+
+<main>
+  <!-- ======================= DASHBOARD ======================= -->
+  <section class="view active" id="view-dashboard">
+    <div class="kpis" id="kpis">
+      <div class="kpi glass"><label>Equity</label><b data-k="equity">₹0</b><small data-k="ret">from ₹30,000</small></div>
+      <div class="kpi glass"><label>Today P&amp;L</label><b data-k="today_pnl">₹0</b><small>closed + open, after charges</small></div>
+      <div class="kpi glass"><label>Open P&amp;L</label><b data-k="unrealized">₹0</b><small data-k="openCount">no open trades</small></div>
+      <div class="kpi glass"><label>Win rate</label><b data-k="win_rate">—</b><small data-k="tradeCount">0 trades</small></div>
+    </div>
+    <div class="index-grid">
+      <article class="index-card glass" data-index="NIFTY"></article>
+      <article class="index-card glass" data-index="SENSEX"></article>
+    </div>
+    <div class="glass panel">
+      <div class="panel-head"><h3>Live signal feed</h3><span class="muted" id="engineStatus">—</span></div>
+      <ul class="feed" id="feedDash"></ul>
+    </div>
+  </section>
+
+  <!-- ======================= OPTION CHAIN ======================= -->
+  <section class="view" id="view-chain">
+    <div class="glass panel">
+      <div class="panel-head">
+        <div class="seg" id="chainSeg"><button data-i="NIFTY" class="on">NIFTY · NSE</button><button data-i="SENSEX">SENSEX · BSE</button></div>
+        <div class="chain-meta" id="chainMeta"></div>
+      </div>
+      <div class="legend"><span><i class="sw ce"></i>Call (CE) open interest</span><span><i class="sw pe"></i>Put (PE) open interest</span><span class="muted">Change in OI is since the previous 30-second Stage 8 cycle</span></div>
+      <div class="chain-wrap">
+        <table class="chain" id="chainTable">
+          <thead><tr><th>CE OI</th><th>OI chg</th><th>CE LTP</th><th class="k">Strike</th><th>PE LTP</th><th>OI chg</th><th>PE OI</th></tr></thead>
+          <tbody></tbody>
+        </table>
+        <div class="empty" id="chainEmpty">The option chain appears once the engine has run a cycle.</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ======================= PAPER TEST ======================= -->
+  <section class="view" id="view-paper">
+    <div class="paper-top">
+      <div class="glass capital">
+        <div class="ring-wrap">
+          <svg viewBox="0 0 120 120" class="ring" aria-hidden="true">
+            <circle cx="60" cy="60" r="52" class="ring-bg"/>
+            <circle cx="60" cy="60" r="52" class="ring-fg" id="ringFg"/>
+          </svg>
+          <div class="ring-text"><b id="retPct">0.00%</b><small>return</small></div>
+        </div>
+        <div class="cap-nums">
+          <label>Paper capital</label>
+          <b class="big" id="capEquity">₹30,000</b>
+          <div class="cap-row"><span>Start</span><b id="capStart">₹30,000</b></div>
+          <div class="cap-row"><span>Cash free</span><b id="capCash">₹30,000</b></div>
+          <div class="cap-row"><span>Realised</span><b id="capReal">₹0</b></div>
+          <div class="cap-row"><span>Charges paid</span><b id="capChg">₹0</b></div>
+        </div>
+      </div>
+      <div class="glass controls">
+        <div class="seg big" id="modeSeg"><button data-m="LIVE">Live Kite data</button><button data-m="SIMULATED">Simulated (test)</button></div>
+        <div class="ctl-row">
+          <button class="btn primary" id="btnStart"><span class="i">▶</span> Start paper trading</button>
+          <button class="btn" id="btnStop"><span class="i">■</span> Stop</button>
+        </div>
+        <div class="ctl-row">
+          <button class="btn ghost" id="btnClose">Close all positions</button>
+          <button class="btn ghost danger" id="btnReset">Reset account</button>
+        </div>
+        <div class="toggles" id="toggles"></div>
+        <p class="muted tiny" id="ctlNote">Paper trading only. No orders are ever sent to Zerodha.</p>
+      </div>
+    </div>
+
+    <div class="glass panel">
+      <div class="panel-head"><h3>Equity curve</h3><span class="muted" id="curveNote">after charges</span></div>
+      <div class="chart" id="equityChart"><div class="tip" id="eqTip"></div></div>
+    </div>
+
+    <div class="paper-bottom">
+      <div class="glass panel">
+        <div class="panel-head"><h3>Open paper positions</h3><span class="muted" id="posCount">0</span></div>
+        <div class="positions" id="positions"><div class="empty">No open positions. Entries need a confirmed Stage 9 signal.</div></div>
+      </div>
+      <div class="glass panel">
+        <div class="panel-head"><h3>Engine events</h3><span class="muted" id="locks"></span></div>
+        <ul class="feed" id="feedPaper"></ul>
+      </div>
+    </div>
+  </section>
+
+  <!-- ======================= TRADE LOG ======================= -->
+  <section class="view" id="view-log">
+    <div class="glass panel">
+      <div class="panel-head">
+        <h3>Closed paper trades</h3>
+        <div class="filters">
+          <select id="fStrategy"><option value="">All strategies</option><option>V16</option><option value="HERO_ZERO">Hero Zero</option></select>
+          <select id="fIndex"><option value="">Both indices</option><option>NIFTY</option><option>SENSEX</option></select>
+          <button class="btn ghost" id="btnCsv">Export CSV</button>
+        </div>
+      </div>
+      <div class="log-stats" id="logStats"></div>
+      <div class="table-wrap">
+        <table class="log" id="logTable">
+          <thead><tr><th>Exit</th><th>Index</th><th>Strategy</th><th>Contract</th><th>Qty</th><th>Entry</th><th>Exit</th><th>R</th><th>Reason</th><th>Net ₹</th></tr></thead>
+          <tbody></tbody>
+        </table>
+        <div class="empty" id="logEmpty">No closed trades yet.</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ======================= KITE CONNECT ======================= -->
+  <section class="view" id="view-connect">
+    <div class="connect-grid">
+      <div class="glass panel">
+        <div class="panel-head"><h3>Zerodha Kite Connect</h3><span class="pill" id="kitePill">—</span></div>
+        <ul class="checks" id="checks"></ul>
+        <p class="err" id="kiteErr"></p>
+        <div class="ctl-row">
+          <a class="btn primary" id="btnLogin" href="/api/kite/login">Log in with Kite</a>
+          <button class="btn" id="btnReconnect">Check connection</button>
+        </div>
+        <details class="howto" open>
+          <summary>How to connect</summary>
+          <ol>
+            <li><b>Option A, keeps your VM running:</b> copy the file <code>.kite_access_token</code> from the VM into <code>D:\Hero-Zero\nifty_v14_7\</code>, then press <i>Check connection</i>. Tokens expire every morning, so repeat this daily.</li>
+            <li><b>Option B, log in here:</b> add your API secret as <code>KITE_API_SECRET</code> (or <code>.credentials.json</code> → <code>zerodha.api_secret</code>), set the Kite app's redirect URL to <code>http://127.0.0.1:8000/</code>, then press <i>Log in with Kite</i>. A new login can end the session on your VM.</li>
+          </ol>
+          <p class="muted tiny">Keys and tokens stay in local files and are never shown on this page.</p>
+        </details>
+      </div>
+      <div class="glass panel">
+        <div class="panel-head"><h3>Paper account settings</h3></div>
+        <form id="settingsForm" class="form">
+          <label>Starting capital (₹)<input type="number" id="sCapital" min="1000" step="1000"></label>
+          <label>Risk per trade (% of equity)<input type="number" id="sRisk" min="0.5" max="10" step="0.5"></label>
+          <button class="btn primary" type="submit">Save</button>
+          <span class="muted tiny" id="saveNote"></span>
+        </form>
+        <div class="rules">
+          <h4>What the desk runs</h4>
+          <p><b>V16 core</b>, on NIFTY (NFO) and SENSEX (BFO): the repo's Stage 8 option-chain and technical report every 30 s, a Stage 9 vote of 2 out of 3 cycles, and entries 09:15–15:00 only on a confirmed signal without caution. Premium ₹110–220 for NIFTY. Exits use the repo's <code>v16_rules.py</code>: 1R stop, locks at 1R and 1.6R, trailing from 2R, a 20-minute stagnation exit, a 2.4R/2.8R target, and a forced exit at 15:25. Trading locks after 2 losses in a row or −2R in a day.</p>
+          <p><b>Hero Zero</b>, only on that index's own expiry day: the repo's <code>HeroZeroStrategy</code> gates, 14:00–15:20, premium ₹5–25, a 50% stop and a 3R target.</p>
+          <p class="warn-note">SENSEX uses NIFTY's point settings ×3 (premium band, stops and targets). That scaling has not been backtested. The full V16 engine's breakout, spike and structure gates are not included here.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>Paper trading only · No orders are placed · Not investment advice</footer>
+<div class="toast" id="toast"></div>
+<script src="/app.js"></script>
+</body>
+</html>
