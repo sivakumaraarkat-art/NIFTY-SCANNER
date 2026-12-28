@@ -39,6 +39,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
+from functools import lru_cache
 from html import unescape
 from pathlib import Path
 from typing import NamedTuple
@@ -208,7 +209,7 @@ FO_STOCKS.update({
     "HDFCAMC": ["HDFC AMC", "HDFC Asset Management", "HDFCAMC"], "HINDZINC": ["Hindustan Zinc", "HINDZINC"],
     "HYUNDAI": ["Hyundai Motor India", "Hyundai India", "HMIL"],
     "ICICIGI": ["ICICI Lombard", "ICICIGI"], "ICICILIFE": ["ICICI Prudential Life", "ICICI Pru Life", "ICICI Life", "ICICILIFE"],
-    "IDEA": ["Vodafone Idea", "IDEA"], "IDFCFIRSTB": ["IDFC First Bank", "IDFC First", "IDFCFIRSTB"],
+    "IDEA": ["Vodafone Idea", "IDEA", r"(?-i:\bVi\b)(?=\s+(?:stock|shares?|Q[1-4]|results?|AGR|tariff|board|to\s+raise))"], "IDFCFIRSTB": ["IDFC First Bank", "IDFC First", "IDFCFIRSTB"],
     "INDIANB": [r"(?-i:\bIndian Bank\b)(?!s\b|\s+(?:stocks|sector|Association|employees))", "INDIANB"],
     "INDIGO": ["InterGlobe Aviation", "InterGlobe", r"(?-i:\bIndiGo\b)", "INDIGO"],
     "INDUSTOWER": ["Indus Towers", "INDUSTOWER"], "INOXWIND": ["Inox Wind", "INOXWIND"],
@@ -578,6 +579,14 @@ def extract_sentiment(text: str) -> str:
             return 'disputed'
         return 'neutral'
 
+    # "Shares slid even though profit rose": the share price move is the news, not the part after "even though".
+    contrast = re.split(r'\b(?:even\s+though|even\s+as|despite|in\s+spite\s+of|although)\b', value, maxsplit=1, flags=re.I)
+    if len(contrast) == 2 and re.search(r'\b(?:shares?|stock)\b', contrast[0], re.I):
+        slid = r'\b(?:shares?|stock)\s+(?:price\s+)?(?:\w+\s+){0,2}(?:slid|slides?|slips?|slipped|fell|dropped|sank|sinks?|tumbled|plunged|slumped|crashed)\b'
+        lead = 'bearish' if re.search(slid, contrast[0], re.I) else score_clause(contrast[0])
+        if lead in ('bullish', 'bearish') and not re.search(r'[;,|]|\b(?:and|but|while|whereas)\b', contrast[0], re.I):
+            return lead
+
     # Split on contrastive conjunctions, clause-joining 'and', or punctuation to isolate independent claims
     clauses = [c.strip() for c in re.split(r'\b(?:and|but|however|although|whereas|while)\b|[;,]', value, flags=re.I) if c.strip()]
     votes = [score_clause(c) for c in clauses]
@@ -632,7 +641,47 @@ def scan_twitter_sentiment(hours: int = 24, today_only: bool = False) -> dict:
 # ──────────────────────────────────────────────────────────────
 # AGGREGATE RESULTS
 # ──────────────────────────────────────────────────────────────
-def aggregate_results(rss_results: dict, twitter_results: dict) -> dict:
+# A neutral list headline ("Stocks to watch: A, B, C", "Sensex live: A, B top losers") says little about
+# any one stock, so it must not outvote real company news (Dr Reddy's USFDA setback, 21-Dec-2026).
+LIST_HEADLINE_WEIGHT = 0.25
+LIST_HEADLINE = re.compile(r'\b(?:stocks?\s+(?:to\s+(?:watch|buy)|in\s+(?:news|focus)|picks?)|stock\s+market\s+(?:today|live)|'
+                           r'sensex\s+today|top\s+(?:losers|gainers))\b', re.I)
+
+
+def article_weights(symbol: str, articles: list[NewsItem], now: datetime) -> list[float]:
+    """Half the weight every 12 hours. Neutral list headlines count a quarter, but only when at least two
+    headlines about this company alone agree on a direction; one headline cannot make a call this way."""
+    own = [a.sentiment for a in articles if a.sentiment in ('bullish', 'bearish') and match_symbols(a.title) == [symbol]]
+    agree = len(own) >= 2 and len(set(own)) == 1
+    weights = []
+    for a in articles:
+        weight = 2 ** (-max(0, (now - a.published).total_seconds() / 3600) / 12)
+        if agree and a.sentiment == 'neutral' and (LIST_HEADLINE.search(a.title) or len(match_symbols(a.title)) > 1):
+            weight *= LIST_HEADLINE_WEIGHT
+        weights.append(weight)
+    return weights
+
+
+def headlines_seen_on_earlier_days(output_dir: Path, now: datetime | None = None, days: int = 4) -> set[tuple[str, str]]:
+    """(symbol, headline key) pairs already reported by a scan on an earlier IST date."""
+    today = (now or datetime.now(timezone.utc)).astimezone(IST).date()
+    seen: set[tuple[str, str]] = set()
+    for f in output_dir.glob('news_scan_twitter_*.json'):
+        m = re.match(r'news_scan_twitter_(\d{8})_', f.name)
+        try:
+            day = datetime.strptime(m.group(1), '%Y%m%d').date() if m else None
+            if day is None or not today - timedelta(days=days) <= day < today:
+                continue
+            data = json.loads(f.read_text(encoding='utf-8')).get('data', {})
+            for symbol, entry in data.items():
+                seen.update((symbol, headline_key(a['title'])) for a in entry.get('articles', []))
+                seen.update((symbol, k) for k in entry.get('repeated_headline_keys', []))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue  # an unreadable old log must never stop today's scan
+    return seen
+
+
+def aggregate_results(rss_results: dict, twitter_results: dict, seen_before: set[tuple[str, str]] | None = None) -> dict:
     grouped = defaultdict(list)
     for source in (rss_results, twitter_results):
         for symbol, items in source.items():
@@ -657,7 +706,11 @@ def aggregate_results(rss_results: dict, twitter_results: dict) -> dict:
                 unique.append(article)
         if not unique:
             continue
-        weights = [2 ** (-max(0, (now-a.published).total_seconds()/3600) / 12) for a in unique]
+        # A headline already reported on an earlier day is old news: no second bullish/bearish vote.
+        repeated = [headline_key(a.title) for a in unique if (symbol, headline_key(a.title)) in (seen_before or set())]
+        unique = [a._replace(sentiment='neutral', score=50.0) if headline_key(a.title) in repeated else a for a in unique]
+        weights = [w * (LIST_HEADLINE_WEIGHT if headline_key(a.title) in repeated else 1.0)
+                   for a, w in zip(unique, article_weights(symbol, unique, now))]
         total = sum(weights)
         bull = sum(w for a,w in zip(unique,weights) if a.sentiment == 'bullish')/total
         bear = sum(w for a,w in zip(unique,weights) if a.sentiment == 'bearish')/total
@@ -666,7 +719,8 @@ def aggregate_results(rss_results: dict, twitter_results: dict) -> dict:
         direction = 'NEUTRAL' if conflict else 'BULLISH' if score >= 60 else 'BEARISH' if score <= 40 else 'NEUTRAL'
         result[symbol] = {'news': unique, 'avg_score': score, 'count': len(unique),
                           'sentiment': direction, 'is_conflicting': conflict,
-                          'bullish_weight': round(bull,4), 'bearish_weight': round(bear,4)}
+                          'bullish_weight': round(bull,4), 'bearish_weight': round(bear,4),
+                          'repeated_headline_keys': repeated}
     return result
 
 
@@ -780,6 +834,7 @@ def save_execution_log(results: dict, hours: int, output_dir: Path = Path('logs'
         dir_age_hours = round(max(0, (now - directional_art.published).total_seconds() / 3600), 1) if directional_art else 999.0
 
         enriched[symbol]={**analysis,'avg_score':data['avg_score'],'article_count':data['count'],
+            'repeated_headline_keys': data.get('repeated_headline_keys', []),
             'directional_headline': directional_art.title if directional_art else '',
             'directional_headline_published_at': directional_art.published.isoformat() if directional_art else None,
             'directional_age_hours': dir_age_hours,
@@ -826,7 +881,7 @@ def main():
     FETCH_STATUS.clear()
     rss=scan_rss_feeds(args.hours,args.today_only)
     social={} if args.skip_social else scan_twitter_sentiment(args.hours,args.today_only)
-    combined=aggregate_results(rss,social)
+    combined=aggregate_results(rss,social,headlines_seen_on_earlier_days(args.output_dir))
     success=sum(bool(status.get('ok')) for status in FETCH_STATUS.values())
     log=save_execution_log(combined,args.hours,args.output_dir,args.today_only,success)
     excel=None if args.no_excel or not success else generate_sentiment_excel(combined,args.hours,args.output_dir)
@@ -848,6 +903,7 @@ def main():
 def clean_text(value: str) -> str:
     return re.sub(r'\s+', ' ', unescape(re.sub(r'<[^>]*>', ' ', value or ''))).strip()
 
+@lru_cache(maxsize=4096)  # each headline is matched several times per scan
 def entity_mentions(text: str) -> list[tuple[int, int, str, str]]:
     """Prefer specific company names; never match ambiguous words case-insensitively."""
     text = clean_text(text)
@@ -893,6 +949,8 @@ NOT_A_LISTED_STOCK = (
     r'\bMCX\s+(?:crude|gold|silver|natural\s+gas|copper|zinc|aluminium|aluminum|nickel|lead|bullion|futures?|'
     r'commodit\w*|cotton|mentha|Bulldex|iCOMDEX|holidays?|timings?|trading\s+hours|market\s+hours)\b', r'\b(?:on|at)\s+(?:the\s+)?MCX\b',
     r'\bLIC\s+(?:MF|Mutual\s+Fund)\b', r'\bHDFC\s+(?:MF|Mutual\s+Fund)\b',
+    # 28-Dec-2026: the demerged Vedanta companies trade separately; VEDL is only the parent
+    r'\bVedanta\s+(?:Alumini?um|Oil|Power|Iron|Steel|Group)\b', r'\bSouth\s+Indian\s+Bank\b',
 )
 
 # Brokers that are also listed F&O stocks: when the headline quotes them as the source of a view,
