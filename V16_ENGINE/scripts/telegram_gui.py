@@ -53,6 +53,14 @@ def _pts(price: Any, entry: Any) -> str:
         return ""
 
 
+def _ratio(value: Any) -> str:
+    """Volume ratio with two decimals, e.g. 1.90x."""
+    try:
+        return f"{float(str(value).strip().rstrip('xX')):.2f}x"
+    except ValueError:
+        return "N/A"
+
+
 def _ladder_rows(rows, entry) -> str:
     """rows: [(icon, price, label)], shown highest price first; points from entry in italics."""
     good = []
@@ -362,7 +370,7 @@ class TelegramGUI:
         pcr_text = f"{float(pcr):.2f}" if pcr is not None else "N/A"
         context = " · ".join(x for x in (
             f"bias {data.get('bias', 'N/A')}",
-            f"volume {data.get('volume', 'N/A')} ({data.get('volume_ratio', 'N/A')}x)",
+            f"volume {data.get('volume', 'N/A')} ({_ratio(data.get('volume_ratio'))})",
             f"PCR {pcr_text}",
             f"{data.get('quality', 'N/A')} / {data.get('confidence', 'N/A')}",
         ))
@@ -392,7 +400,7 @@ class TelegramGUI:
             _kv("Reason", data.get("reason", "FILTERED")),
             f"<i>{html_escape(str(data.get('detail', '')))}</i>" if data.get("detail") else "",
             f"📍 Spot <b>{tg_index(data.get('nifty_ltp'))}</b> · bias {html_escape(str(data.get('bias', 'N/A')))} · "
-            f"vol {html_escape(str(data.get('volume_ratio', 'N/A')))}x · PCR {pcr_text}",
+            f"vol {_ratio(data.get('volume_ratio'))} · PCR {pcr_text}",
         )
         return self.send(message)
 
