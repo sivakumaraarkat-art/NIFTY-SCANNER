@@ -292,6 +292,37 @@ def summarize(rows):
             "capital": sum(r["Capital Needed (₹)"] for r in graded)}
 
 
+GROUPS = (("Intraday options", "INTRADAY"), ("BTST", "BTST"),
+          ("Hero-Zero paper", "HERO-ZERO (PAPER)"), ("Hero-Zero real", "HERO-ZERO (REAL"))
+
+
+def render_summary(rows, saved_to_drive, today):
+    """Telegram text. The main figures are options and BTST only; Hero-Zero has its own lines."""
+    from telegram_alerts import tg_ui as ui
+    s = summarize([r for r in rows if not r["Strategy"].startswith("HERO-ZERO")])
+    win_rate = (s["wins"] / s["graded"] * 100) if s["graded"] else 0.0
+    ret_pct = (s["net"] / s["capital"] * 100) if s["capital"] else 0.0
+    split = []
+    for label, prefix in GROUPS:
+        g = summarize([r for r in rows if r["Strategy"].startswith(prefix)])
+        if g["signals"]:
+            result = f"{ui.rupees(g['net'], 0, signed=True)}  {g['wins']}W / {g['graded'] - g['wins']}L" if g["graded"] else "no result yet"
+            split.append((label, result))
+    drive = "also saved to Google Drive" if saved_to_drive else "NOT saved to Google Drive (upload failed)"
+    return ui.join(
+        ui.header(ui.tone(s["net"]), "Weekly options & BTST audit", f"week ending {today:%d %b %Y}"),
+        ui.RULE,
+        ui.kv([("Net P&L, options + BTST", f"{ui.rupees(s['net'], 0, signed=True)}  {ret_pct:+.1f}%"),
+               ("Setups", f"{s['signals']}  ({s['ungraded']} not graded yet)" if s["ungraded"] else str(s["signals"])),
+               ("Win rate", f"{win_rate:.0f}%  {s['wins']}W / {s['graded'] - s['wins']}L"),
+               ("Capital", ui.rupees(s["capital"], 0))]),
+        ui.RULE,
+        ui.kv(split),
+        ui.note("After charges. Hero-Zero is not in the net P&L above. Trades without a result yet are listed but "
+                f"not counted. Trade-by-trade workbook attached; {drive}."),
+        ui.footer("paper, except Hero-Zero real"))
+
+
 def generate_weekly_audit_excel():
     kite = get_kite_client()
     instruments = get_nfo_instruments(kite) if kite else []
@@ -299,8 +330,6 @@ def generate_weekly_audit_excel():
     if not all_signals:
         print("No signals found in logs for the past 7 days.")
         return
-    s = summarize(all_signals)
-
     df = pd.DataFrame(all_signals)
     df = df.sort_values(by=["Trade Date", "Entry Time"], ascending=False)
 
@@ -308,7 +337,13 @@ def generate_weekly_audit_excel():
     df.to_excel(output_file, index=False, sheet_name='Weekly Signal Audit')
     print(f"\nCreated Pre-Populated Weekly Audit Tracker: {output_file}")
 
-    # Deliver summary and Excel workbook to Telegram & Google Drive
+    # Google Drive first, so the Telegram text can say whether the upload really worked.
+    try:
+        saved_to_drive = upload_to_google_drive(output_file)
+    except Exception as e:
+        print(f"Google Drive upload failed: {e}")
+        saved_to_drive = False
+
     try:
         from dotenv import load_dotenv
 
@@ -319,20 +354,8 @@ def generate_weekly_audit_excel():
         if bot_token and chat_id:
             print("Dispatching Weekly Audit Report & Excel file to Telegram...")
 
-            win_rate = (s["wins"] / s["graded"] * 100) if s["graded"] else 0.0
-            ret_pct = (s["net"] / s["capital"] * 100) if s["capital"] else 0.0
-
             from telegram_alerts import tg_ui as ui
-            summary_msg = ui.join(
-                ui.header(ui.tone(s["net"]), "Weekly options & BTST audit",
-                          f"week ending {datetime.now().strftime('%d %b %Y')}"),
-                ui.RULE,
-                ui.kv([("Net P&L", f"{ui.rupees(s['net'], 0, signed=True)}  {ret_pct:+.1f}%"),
-                       ("Setups", f"{s['signals']}  ({s['ungraded']} not graded yet)" if s["ungraded"] else str(s["signals"])),
-                       ("Win rate", f"{win_rate:.0f}%  {s['wins']}W / {s['graded'] - s['wins']}L"),
-                       ("Capital", ui.rupees(s["capital"], 0))]),
-                ui.note("After charges. Trades without a result yet are listed but not counted. Trade-by-trade workbook attached and saved to Google Drive."),
-                ui.footer("paper"))
+            summary_msg = render_summary(all_signals, saved_to_drive, datetime.now())
             if ui.send(bot_token, chat_id, summary_msg) and ui.send_document(
                     bot_token, chat_id, output_file,
                     f"📊 Weekly trade audit · {datetime.now().strftime('%d %b %Y')}"):
@@ -340,11 +363,8 @@ def generate_weekly_audit_excel():
             else:
                 print("Telegram delivery incomplete (see warning above).")
 
-        # ----------- GOOGLE DRIVE UPLOAD LOGIC -----------
-        upload_to_google_drive(output_file)
-
     except Exception as e:
-        print(f"Uploads failed: {e}")
+        print(f"Telegram delivery failed: {e}")
 
 if __name__ == "__main__":
     generate_weekly_audit_excel()

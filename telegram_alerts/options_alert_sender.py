@@ -22,8 +22,12 @@ try:
 except ImportError:
     import tg_ui as ui  # type: ignore[no-redef]
 
-load_dotenv()
+try:
+    from src.scanners import strategy_rules as rules
+except ImportError:  # run from src/scanners
+    import strategy_rules as rules  # type: ignore[no-redef]
 
+load_dotenv()
 
 
 def _get_credentials():
@@ -106,18 +110,22 @@ def render_option_card(i: int, c: dict, is_btst: bool) -> str:
     if c.get("dte") not in (None, "N/A"):
         greeks.append(f"{c['dte']}d to expiry")
     rr = (t1 - entry) / (entry - sl) if entry > sl > 0 and t1 else None
-    money = [("", f"{lots} lots × {lot_size}"), ("", ui.rupees(capital, 0))]
-    if max_risk is not None:
+    # Stock BTST is sold at the next 09:15 open: no stop or target is used, so none is shown.
+    sold_at_open = is_btst and symbol not in INDEX_SYMBOLS and rules.BTST_STOCK_EXIT_AT_OPEN
+    money = [("", f"{lots} lot{'s' if lots != 1 else ''} × {lot_size}"), ("", ui.rupees(capital, 0))]
+    if max_risk is not None and not sold_at_open:
         money.append(("risk", ui.rupees(float(max_risk), 0)))
     if is_btst and gap_risk:
-        money.append(("gap risk", ui.rupees(float(gap_risk), 0)))
-    if rr:
+        money.append((f"loss if it opens {rules.BTST_GAP_LOSS_PCT:g}% lower" if sold_at_open else "gap risk",
+                      ui.rupees(float(gap_risk), 0)))
+    if rr and not sold_at_open:
         money.append(("R:R", f"1:{rr:.1f}"))
     tags, headline = _catalyst(c)
     blocks = [
         f"{ui.keycap(i)} <b>{ui.esc(symbol)} {strike:,.0f} {opt_type}</b>  {dot} BUY",
         ui.score_bar(c.get("score")),
-        ui.ladder(entry, sl or None, [("T1", t1), ("T2", t2 if is_btst else None)]),
+        (f"🔵 <b>₹{entry:,.2f}</b> BUY\n⏰ Sell all at the 09:15 open next trading day" if sold_at_open else
+         ui.ladder(entry, sl or None, [("T1", t1), ("T2", t2 if is_btst else None)])),
         ui.money_line(money),
         ui.note(" · ".join(greeks + ([tags] if tags else []))) if (greeks or tags) else "",
         f"📰 <i>{ui.esc(headline)}</i>" if headline else "",
@@ -215,6 +223,18 @@ def render_options_scan(selected, *, is_btst: bool, batch_id=None, n_stock=0, n_
                 "New entries 10:00-13:00 only; flat by 15:25.")
     return ui.scan_message(ui.header(icon, title, sub), cards,
                            [ui.note(plan), ui.footer(*(([batch_id] if batch_id else []) + ["paper signals, not advice"]))])
+
+
+def render_no_btst(prices_ok: bool = True) -> str:
+    """15:00 message for a day without a BTST trade, so silence never looks like a crash."""
+    why = ("The scan ran; no stock or index option passed all the rules." if prices_ok else
+           "The scan could not log in for live prices, so nothing was checked.")
+    return ui.join(ui.header("🌙" if prices_ok else "⚠️", "No BTST today", ui.now_ist().strftime("%a %d %b · %H:%M")),
+                   ui.note(why), ui.footer("paper"))
+
+
+def send_no_btst_message(prices_ok: bool = True) -> bool:
+    return _send_tg(render_no_btst(prices_ok))
 
 
 def send_options_telegram_alerts(candidates, strategy_name="INTRADAY OPTIONS", *,

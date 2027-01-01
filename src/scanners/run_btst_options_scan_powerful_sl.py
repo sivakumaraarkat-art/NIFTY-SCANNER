@@ -57,10 +57,13 @@ except ImportError:
     import strategy_rules as rules  # type: ignore[no-redef]
 
 try:
-    from telegram_alerts.options_alert_sender import send_options_telegram_alerts
+    from telegram_alerts.options_alert_sender import send_no_btst_message, send_options_telegram_alerts
 except ImportError:
     def send_options_telegram_alerts(*args, **kwargs):
         raise RuntimeError("Telegram sender unavailable; install telegram_alerts/options_alert_sender.py")
+
+    def send_no_btst_message(*args, **kwargs):
+        return False
 
 try:
     from src.scanners.options_data_provider import (
@@ -562,6 +565,8 @@ def main():
     if not stock_candidates and not index_candidates:
         print("\n⚠️ No qualified BTST candidates found matching score and theta criteria.")
         save_execution_log(args, [], stock_candidates, index_candidates, log_dir)
+        if not args.dry_run:
+            print("No-BTST message sent." if send_no_btst_message(kite is not None) else "No-BTST message not delivered.")
         return
 
     # Print results with powerful SL
