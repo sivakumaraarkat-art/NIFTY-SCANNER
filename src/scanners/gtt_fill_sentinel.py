@@ -178,7 +178,8 @@ def find_system_alert(sym, now=None):
                 for c in data.get("candidates", []):
                     if str(c.get("option_symbol", "")).upper() == sym and c.get("is_tradable") is not False:
                         # levels come from the fill (hero_zero_exit_levels / 2x), not from the scan price
-                        found.append({"source": "Hero-Zero", "when": str(when)[:19], "entry": None, "sl": None, "target": None})
+                        found.append({"source": "Hero-Zero", "when": str(when)[:19], "entry": None, "sl": None, "target": None,
+                                      "alert_only": (data.get("exit_plan") or {}).get("alert_only") is True})
 
     found = [a for a in found if a]
     return max(found, key=lambda a: a["when"]) if found else None
@@ -521,6 +522,10 @@ def check_and_attach_oco(kite, verbose=False, hero_zero_only=False):
         planned = timed_exit.planned_trades(LOG_DIR, now.date()).get(sym) if is_hero_zero and product == "NRML" else None
         if planned and planned.get("stop_rs"):
             attach_timed_oco(kite, sym, exchange, product, planned, positions, state, attached, now, notice_once)
+            continue
+        if is_hero_zero and alert.get("alert_only"):
+            notice_once(sym, exchange, qty, avg_price, product,
+                        f"Your own buy of an alert-only Hero-Zero option: nothing will sell it for you. Close it by {rules.HERO_ZERO_ALERT_PLAN['sell_at']}.")
             continue
         t2 = None
         if is_hero_zero:

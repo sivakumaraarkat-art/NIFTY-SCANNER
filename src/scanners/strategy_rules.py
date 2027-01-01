@@ -389,6 +389,9 @@ HERO_ZERO_CHECK_AT, HERO_ZERO_SELL_AT = "15:00", "15:20"
 # To add a 15:00 trade: put "15:00": {"lots": n, "stop_rs": x} here and enable its cron line.
 HERO_ZERO_NIFTY_SLOTS = {"14:30": {"lots": 2, "stop_rs": 3000.0}}
 HERO_ZERO_TARGET_RS = _env_float("HERO_ZERO_TARGET_RS", 20000)
+# User's choice 29-Dec-2026: a second scan at 15:00 (cron, --no-gtt) sends an alert only. No buy order, no sell order, no GTT.
+# The card tells the trader to close by 15:25, and the 15:50 summary grades it at that time.
+HERO_ZERO_ALERT_PLAN = {"alert_only": True, "check_at": None, "sell_at": "15:25"}
 
 
 def hero_zero_slot(scan_time) -> dict:

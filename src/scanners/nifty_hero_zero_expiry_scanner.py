@@ -514,7 +514,8 @@ def send_nifty_hero_zero_telegram_alert(candidates: List[Dict[str, Any]], time_l
         print("⚠️ No NIFTY Hero-Zero candidates qualified for dispatch.")
         return
 
-    _send_hero_zero_tg(hz_cards.render_scan("NIFTY", candidates, time_label))
+    plan = candidates[0].get("exit_plan") or {}
+    _send_hero_zero_tg(hz_cards.render_scan("NIFTY", candidates, time_label, alert_only=plan.get("alert_only") is True))
 
 
 def deploy_automated_nifty_gtt(kite: Any, candidate: Dict[str, Any]) -> Optional[int]:
@@ -670,6 +671,11 @@ def main():
     # Timed exit (hero_zero_timed_exit.py): only for trades this scan orders itself
     exit_plan = rules.hero_zero_exit_plan(datetime.now()) if should_deploy_gtt(args) and not is_fallback else None
 
+    if args.no_gtt and not is_fallback and datetime.now().strftime("%H:%M") >= "14:55":
+        exit_plan = dict(rules.HERO_ZERO_ALERT_PLAN)          # the 15:00 scan: alert only
+        for c in candidates:
+            c["exit_plan"] = exit_plan
+
     if args.dry_run:
         print("\n=== [DRY RUN PREVIEW - NIFTY HERO ZERO] ===")
         for i, c in enumerate(candidates, 1):
@@ -681,7 +687,7 @@ def main():
         _send_hero_zero_tg(hz_cards.render_no_setup("NIFTY", time_slot_label, 12 if early else 10, 55 if early else 42))
     else:
         print(f"\nDispatches Top {len(candidates)} NIFTY scan matches to @Nifty_stage10_paper_bot...")
-        if exit_plan:
+        if exit_plan and not exit_plan.get("alert_only"):
             first = candidates[0]
             first["exit_plan"] = exit_plan
             first["sl"], first["target"] = rules.hero_zero_exit_prices(exit_plan, first["ltp"], first["total_shares"])

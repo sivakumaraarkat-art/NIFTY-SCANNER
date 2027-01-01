@@ -17,6 +17,8 @@ def _num(v) -> str:
 
 
 def _plan_text(plan: Dict[str, Any]) -> str:
+    if plan.get("alert_only"):
+        return f"Nothing is bought or sold for you. If you buy it yourself, close it by {plan['sell_at']}."
     first = f"Sold at {plan['check_at']} if it is below the buy price; otherwise sold" if plan.get("check_at") else "Sold"
     if not plan.get("stop_rs"):
         return f"No stop, no target. {first} at {plan['sell_at']}, automatically."
@@ -48,6 +50,7 @@ def render_scan(index: str, candidates: List[Dict[str, Any]], time_label: str,
         if c.get("sentiment_catalyst"):
             extra.append(ui.line("Why", ui.esc(c["sentiment_catalyst"])))
         plan = c.get("exit_plan")
+        own_levels = bool(plan) and not plan.get("alert_only")   # stop/target GTT levels of a trade the scan orders itself
         if plan:
             extra.append(ui.note(_plan_text(plan)))
         elif no_stop:
@@ -56,7 +59,7 @@ def render_scan(index: str, candidates: List[Dict[str, Any]], time_label: str,
             extra.append(ui.banner("not tradable"))
         cards.append(ui.option_card(f"{i} · {index} {int(float(c.get('strike', 0)))} {opt}",
                                     "🟢" if opt == "CE" else "🔴", facts, entry, sl,
-                                    float(c.get("target") or 0) if plan else float(c.get("t1", 0)), None if plan else float(c.get("t2", 0)) or None, sizing, extra))
+                                    float(c.get("target") or 0) if own_levels else float(c.get("t1", 0)), None if own_levels else float(c.get("t2", 0)) or None, sizing, extra))
     closing = [ui.note("Lottery-style expiry trade: the premium can go to zero. Levels are illustrative; "
                        "check the live contract and liquidity first."),
                ui.footer("scan match, not advice")]
@@ -195,6 +198,6 @@ def render_summary(index: str, evaluations: List[Dict[str, Any]], day_label: str
                    ui.RULE, f"\n{ui.THIN}\n".join(blocks), ui.RULE,
                    ui.note("Real trades use Zerodha's executed orders: sold shares at the sale price, the rest at the last "
                            "15:30 price, net of charges. Paper alerts use 1-minute candles after the alert (or after the "
-                           "buy GTT would have filled), before charges. NIFTY: stop ₹3,000, target ₹20,000, sold at 15:00 if below the buy price, else 15:20. "
+                           "buy GTT would have filled), before charges. NIFTY: stop ₹3,000, target ₹20,000, sold at 15:00 if below the buy price, else 15:20; 15:00 alerts at 15:25. "
                            "Older alerts: all sold at 2×, else the stop or 15:30 price."),
                    ui.footer())

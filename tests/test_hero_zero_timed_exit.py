@@ -572,3 +572,32 @@ def test_summary_grades_the_stop_and_target(monkeypatch, move, code, px):
     ev = summary.evaluate_candidate_performance(c, None, datetime(2026, 12, 29, 14, 30, 5), [])
     want = rules.hero_zero_exit_prices(rules.hero_zero_exit_plan(NOW), ev["entry_price"], 130)[0] if move < 30 else px
     assert ev["pnl"] == pytest.approx((want - ev["entry_price"]) * 130) and code in hero_zero_cards.render_summary("NIFTY", [dict(ev, source="PAPER", alert_time="14:30")], "Tue")
+
+
+def test_1500_scan_is_alert_only(monkeypatch, tmp_path):
+    """29-Dec-2026: the 15:00 cron runs with --no-gtt. Card says close by 15:25; no order, nothing for the exit script."""
+    monkeypatch.setattr(rules, "HERO_ZERO_NIFTY_SLOTS", LIVE_SLOTS)
+    _clock(monkeypatch, 15, 0)
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    sent, orders = [], []
+    monkeypatch.setattr(N, "ROOT", tmp_path), monkeypatch.setattr(N, "get_kite_client", lambda: Q()), monkeypatch.setattr(N, "_send_hero_zero_tg", sent.append)
+    monkeypatch.setattr(N, "get_nfo_instruments", lambda k: _inst(date(2026, 12, 29))), monkeypatch.setattr("sys.argv", ["x", "--force", "--no-gtt"])
+    monkeypatch.setattr(N, "deploy_automated_nifty_gtt", lambda k, c: orders.append(c) or 77)
+    N.main()
+    assert orders == [] and len(sent) == 1
+    assert "ALERT ONLY" in sent[0] and "close it by 15:25" in sent[0] and "automatically" not in sent[0] and "Sold at" not in sent[0]
+    assert X.planned_trades(logs, date(2026, 12, 29)) == {}
+    d = json.loads(next(logs.glob("nifty_hero_zero_*.json")).read_text(encoding="utf-8"))
+    assert d["gtt_deployed"] is False and d["exit_plan"] == rules.HERO_ZERO_ALERT_PLAN
+
+
+def test_alert_only_trade_is_graded_at_1525(monkeypatch):
+    from src.scanners import hero_zero_350pm_summary as S
+    day = datetime(2026, 12, 29)
+    bars = [{"date": day.replace(hour=15, minute=m), "open": 20 + m, "high": 21 + m, "low": 19 + m, "close": 20 + m} for m in range(1, 30)]
+    monkeypatch.setattr(S, "kite_minute_candles", lambda *a, **k: bars)
+    c = {"symbol": "NIFTY", "option_symbol": A, "strike": 1, "option_type": "CE", "entry_price": 20.0, "sl": None, "lot_size": 65,
+         "recommended_qty": 2, "_gtt": False, "exit_plan": dict(rules.HERO_ZERO_ALERT_PLAN)}
+    r = S.evaluate_candidate_performance(c, None, day.replace(hour=15), [])
+    assert r["sold_time"] == "15:25" and r["settlement_price"] == 45 and r["pnl"] == 25 * 130

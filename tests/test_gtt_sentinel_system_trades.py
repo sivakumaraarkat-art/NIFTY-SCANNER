@@ -190,3 +190,16 @@ def test_broken_alert_file_never_crashes_or_invents_a_gtt(env):
     kite = Kite(pos("ITC", 10, 400.0))
     sentinel.check_and_attach_oco(kite)
     assert kite.placed == []
+
+
+@pytest.mark.parametrize("alert_only,placed", [(True, 0), (False, 1)])
+def test_own_buy_of_an_alert_only_hero_zero_gets_no_gtt(env, alert_only, placed):
+    path, sent = env
+    sym = "NIFTY26DEC25400CE"
+    (path / f"nifty_hero_zero_{NOW:%Y%m%d}_150001.json").write_text(json.dumps({
+        "scan_time": NOW.isoformat(), "gtt_deployed": False, "exit_plan": {"alert_only": True, "sell_at": "15:25"} if alert_only else None,
+        "candidates": [{"option_symbol": sym}]}), encoding="utf-8")
+    k = Kite(pos(sym, 130, 20.0, "NRML", "NFO"))
+    sentinel.check_and_attach_oco(k)
+    assert len(k.placed) == placed and len(sent) == 1
+    assert ("Close it by 15:25" in sent[0]) == alert_only
