@@ -35,6 +35,9 @@ sys.path.insert(0, str(SCRIPTS))
 
 # Replay-only option (not a v16_rules parameter); it needs the 2-second capture.
 OVEREXTENDED = "OVEREXTENDED_BLOCK_MINUTES"
+# Replay-only option: moves only the stop (and emergency stop) this many times further away.
+# Target, profit locks, trail and stagnation stay as live. 4/3 = 12% stop, 5/3 = 15% (live 9%).
+STOP_WIDTH = "STOP_WIDTH"
 
 # name -> v16_rules overrides. "current" must stay empty: it is the live rule set.
 VARIANTS = {
@@ -43,10 +46,16 @@ VARIANTS = {
                      "TARGET_R": 3.0, "STRONG_TARGET_R": 3.4},
     "cand_B_stag30": {"STAGNATION_MINUTES": 30, "TRAIL_DISTANCE_R": 0.6},
     "cand_C_over60": {OVEREXTENDED: 60},
+    "cand_D_no_lock2": {"TIER2_R": 99.0},
+    "cand_E_stop12": {STOP_WIDTH: 4 / 3},
+    "cand_F_stop15": {STOP_WIDTH: 5 / 3},
 }
 LABELS = {"current": "Current V16", "cand_A_stop9": "Cand A (no stagnation, lock 1.3R, 3.4R target)",
           "cand_B_stag30": "Cand B (30-min stagnation, 0.6R trail)",
-          "cand_C_over60": "Cand C (overextended block ends after 60 min)"}
+          "cand_C_over60": "Cand C (overextended block ends after 60 min)",
+          "cand_D_no_lock2": "Cand D (no second profit lock)",
+          "cand_E_stop12": "Cand E (12% stop, rest as live)",
+          "cand_F_stop15": "Cand F (15% stop, rest as live)"}
 
 
 def lot_qty() -> int:
@@ -61,11 +70,27 @@ def charges(e: float, x: float, q: int) -> float:
     return float(engine.option_round_trip_charges(e, x, q))
 
 
+def widen_stop(rules, times: float):
+    """Replay only: the next reload of v16_rules puts the live stop back."""
+    live_setup = rules.setup_risk
+
+    def setup_risk(paper, option_ltp, report):
+        live_setup(paper, option_ltp, report)
+        distance = paper.v14_initial_risk_points * times
+        paper.stop_loss = float(option_ltp) - distance
+        paper.v14_emergency_sl = float(option_ltp) - distance * rules.EMERGENCY_R
+
+    rules.setup_risk = setup_risk
+
+
 def apply_rules(overrides: dict):
     """Live v16_rules parameters plus the variant's overrides."""
     import v16_rules
     importlib.reload(v16_rules)                      # back to the live parameters
     for key, value in overrides.items():
+        if key == STOP_WIDTH:
+            widen_stop(v16_rules, value)
+            continue
         if not hasattr(v16_rules, key):
             raise KeyError(f"v16_rules has no parameter {key}")
         setattr(v16_rules, key, value)
