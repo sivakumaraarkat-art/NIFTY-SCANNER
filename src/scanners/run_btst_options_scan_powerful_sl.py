@@ -135,7 +135,7 @@ def get_latest_news_symbols(log_dir: Path) -> list:
     if not news_files:
         return []
     latest_file = max(news_files, key=lambda f: f.stat().st_mtime)
-    file_age_hours = (datetime.now() - datetime.fromtimestamp(latest_file.stat().st_mtime)).total_seconds() / 3600
+    file_age_hours = (time.time() - latest_file.stat().st_mtime) / 3600.0
     if file_age_hours > 36.0:
         print(f"⚠️  [INTEGRATION] News log {latest_file.name} is {file_age_hours:.1f}h old (expired > 36h). Ignoring stale news.")
         return []
@@ -214,6 +214,7 @@ def get_latest_news_symbols(log_dir: Path) -> list:
                 "is_verified": is_verified,
                 "age_hours": age_hours,
                 "credibility": cred_badge,
+                "is_news_candidate": True,
             }
             symbols_with_sentiment.append((sym, sent, final_conviction, meta))
 
@@ -270,15 +271,16 @@ def get_live_market_movers(kite, nfo_instruments, top_n=8) -> list:
             name = sym.replace("NSE:", "")
 
             # Require stronger momentum for BTST (overnight risk)
+            mover_meta = {"is_news_candidate": False, "move_pct": round(abs(pct), 2)}
             if pct >= 1.2 and range_pos >= 75:
                 conviction = int(min(95, 70 + pct * 5 + (5 if vol >= 500000 else 0)))
-                bullish.append((name, "BULLISH 🚀 (BTST Gainer)", conviction))
+                bullish.append((name, "BULLISH 🚀 (BTST Gainer)", conviction, mover_meta))
             elif pct <= -1.2 and range_pos <= 25:
                 conviction = int(min(95, 70 + abs(pct) * 5 + (5 if vol >= 500000 else 0)))
-                bearish.append((name, "BEARISH ⚠️ (BTST Breakdown)", conviction))
+                bearish.append((name, "BEARISH ⚠️ (BTST Breakdown)", conviction, mover_meta))
 
-        bullish.sort(key=lambda x: x[2], reverse=True)
-        bearish.sort(key=lambda x: x[2], reverse=True)
+        bullish.sort(key=lambda x: (x[2], x[3]["move_pct"]), reverse=True)
+        bearish.sort(key=lambda x: (x[2], x[3]["move_pct"]), reverse=True)
 
         return bullish[:top_n] + bearish[:top_n]
     except Exception as e:
@@ -301,7 +303,13 @@ def print_btst_results(stock_candidates: list[dict], index_candidates: list[dict
     print(f"✅ Market hours check: {is_market_hours()}\n")
 
     # Select ONCE. Printing, persistence and Telegram share this ordered selection.
-    selected = select_candidates(stock_candidates, index_candidates)
+    portfolio_gap_cap_pct = float(os.getenv("BTST_MAX_PORTFOLIO_GAP_RISK_PCT", "6.0"))
+    max_total_gap_risk = (account_size * portfolio_gap_cap_pct / 100.0) if portfolio_gap_cap_pct > 0 else None
+    selected = select_candidates(
+        stock_candidates, index_candidates,
+        apply_sector_filter=True,
+        max_total_gap_risk=max_total_gap_risk,
+    )
     selected_stocks = [c for c in selected if c['symbol'] not in INDEX_SYMBOLS]
     index_candidates = [c for c in selected if c['symbol'] in INDEX_SYMBOLS]
 
@@ -503,8 +511,12 @@ def main():
             m_dir = "BULLISH" if "BULLISH" in m_item[1] else "BEARISH"
             if n_dir == m_dir:
                 boosted_score = min(98, max(n_item[2], m_item[2]) + 5)
-                n_meta = n_item[3] if len(n_item) > 3 else {}
+                n_meta = dict(n_item[3]) if len(n_item) > 3 and isinstance(n_item[3], dict) else {}
+                m_meta = m_item[3] if len(m_item) > 3 and isinstance(m_item[3], dict) else {}
                 n_meta["dual_confirmed"] = True
+                n_meta["is_news_candidate"] = True
+                if "move_pct" in m_meta:
+                    n_meta["move_pct"] = m_meta["move_pct"]
                 combined.append((sym, f"{n_dir} 🚀 [DUAL CONFIRMED: News + Technical]", boosted_score, n_meta))
                 seen_syms.add(sym)
 
@@ -547,17 +559,25 @@ def main():
         account_size=args.account_size,
         min_score=args.min_score,
         min_dte=3,
+        apply_sector_filter=False,
     )
 
-    # Filter candidates by theta decay limit for BTST
-    stock_candidates = [
-        c for c in resolved
-        if c['symbol'] not in INDEX_SYMBOLS and passes_theta_filter(c['theta'], c['ltp'])
-    ]
-    index_candidates = [
-        c for c in resolved
-        if c['symbol'] in INDEX_SYMBOLS and passes_theta_filter(c['theta'], c['ltp'])
-    ]
+    # Filter candidates by theta decay limit for BTST (with explicit rejection logs)
+    stock_candidates, index_candidates = [], []
+    for c in resolved:
+        ltp_val = float(c.get('ltp', 0) or 0)
+        theta_val = float(c.get('theta', 0) or 0)
+        if not passes_theta_filter(theta_val, ltp_val):
+            decay_pct = (abs(theta_val) / ltp_val * 100.0) if ltp_val > 0 else 999.0
+            print(
+                f"🛡️ SKIPPED: {c['symbol']} {c['option_symbol']} theta decay "
+                f"{decay_pct:.1f}%/day > 15% limit."
+            )
+            continue
+        if c['symbol'] in INDEX_SYMBOLS:
+            index_candidates.append(c)
+        else:
+            stock_candidates.append(c)
 
     # No forced fallback: on days when fewer contracts clear the bar, BTST takes fewer (or no) trades.
     # (The old 'guarantee 2 strikes' path re-ran the scan 10 points lower, adding weak overnight risk.)

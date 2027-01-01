@@ -1,4 +1,4 @@
-"""Intraday stock options are recorded at the ask (what a buyer pays), not at an old last trade."""
+"""Stock options (intraday and BTST) are recorded at the ask (what a buyer pays), not at an old last trade."""
 from datetime import date, timedelta
 
 import pytest
@@ -13,6 +13,9 @@ class Kite:
 
     def quote(self, keys):
         return {k: dict(self.q) if k.startswith("NFO:") else {"last_price": 1000.0, "ohlc": {"close": 990.0}} for k in keys}
+
+    def ltp(self, key):
+        return {key: {"last_price": 1000.0}}
 
 
 def resolve(monkeypatch, last, bid, ask, **k):
@@ -31,9 +34,25 @@ def test_intraday_entry_stop_and_targets_use_the_ask(monkeypatch, last, bid, ask
     assert c["capital_needed"] == round(c["total_shares"] * ask, 2)
 
 
-def test_btst_entry_is_unchanged(monkeypatch):
+def test_btst_entry_uses_the_ask(monkeypatch):
     c = resolve(monkeypatch, 28.2, 28.0, 28.4, is_btst=True)
-    assert c is None or c["entry_price"] == 28.2
+    assert c["entry_price"] == c["ltp"] == 28.4
+
+
+def test_no_live_stock_price_means_no_trade(monkeypatch):
+    monkeypatch.setattr(Kite, "ltp", lambda self, key: {})
+    assert resolve(monkeypatch, 28.2, 28.0, 28.4) is None
+
+
+def test_one_lot_over_the_risk_budget_is_skipped(monkeypatch):
+    assert resolve(monkeypatch, 28.2, 28.0, 28.4, account_size=100000.0) is None
+
+
+def test_btst_batch_keeps_one_per_sector_and_the_night_limit():
+    from src.scanners.btst_batch import select_candidates
+    c = [{"symbol": s, "option_symbol": s + "CE", "option_type": "CE", "score": n, "gap_risk": 9000.0}
+         for s, n in (("TCS", 98), ("INFY", 97), ("SBIN", 96), ("ITC", 95), ("LT", 94))]
+    assert [x["symbol"] for x in select_candidates(c, [], max_total_gap_risk=30000.0)] == ["TCS", "SBIN", "ITC"]
 
 
 def test_missing_ask_is_still_skipped(monkeypatch):

@@ -23,7 +23,7 @@ def test_targets():
 def test_only_strong_moves_in_the_trade_direction_pass():
     c = [("UP5", "BULLISH", 95), ("UP4", "BULLISH", 91), ("UP3", "BULLISH", 98, {"n": 1}), ("DOWN5", "BEARISH", 95),
          ("DOWN5", "BULLISH", 98, {}), ("UP5", "BEARISH", 95), ("FLAT", "BULLISH", 98, {}), ("NOPRICE", "BULLISH", 98)]
-    assert scan.keep_strong_movers(Kite(), c) == [c[0], c[1], c[3]]
+    assert scan.keep_strong_movers(Kite(), c) == [(*c[0], {"move_pct": 5.0}), (*c[1], {"move_pct": 4.0}), (*c[3], {"move_pct": 5.0})]
 
 
 def test_no_prices_means_no_trades():
@@ -51,6 +51,7 @@ def test_whole_scan_uses_the_filter_and_target(monkeypatch, tmp_path, movers, re
     monkeypatch.setattr(scan.save_execution_log, "__defaults__", (tmp_path / "logs",))
     (tmp_path / "logs").mkdir()
     monkeypatch.setattr(R, "intraday_entry_allowed", lambda t: True)
+    monkeypatch.setattr(scan, "now_ist", lambda: datetime(2026, 12, 30, 10, 20))      # after 14:30 the scan uses other targets
     monkeypatch.setattr(scan.sys, "argv", ["scan", "--use-news-candidates", "--min-score", "90"])
     scan.main()
     assert seen == ([resolved] if resolved else [])

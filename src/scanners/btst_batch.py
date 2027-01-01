@@ -42,9 +42,21 @@ def contract_id(candidate):
     return f"{exchange}:{symbol}"
 
 
-def select_candidates(stocks, indices, allow_stock_pe=None):
+def _stock_sector(symbol):
+    try:
+        from src.scanners.options_data_provider import get_sector_group
+    except ImportError:
+        from options_data_provider import get_sector_group  # type: ignore[no-redef]
+    return get_sector_group(symbol) if symbol else None
+
+
+def select_candidates(stocks, indices, allow_stock_pe=None, apply_sector_filter=True, max_total_gap_risk=None):
     """Up to 4 stock contracts (CE only unless stock PE is allowed: then 2 CE + 2 PE first)
-    plus one index slot; at most five."""
+    plus one index slot; at most five.
+
+    Applies post-theta sector deduplication (max 1 stock per correlated sector) and an
+    optional aggregate overnight gap-risk cap across the selected batch.
+    """
     seen = set()
     unique = []
     for item in stocks + indices:
@@ -55,15 +67,62 @@ def select_candidates(stocks, indices, allow_stock_pe=None):
         if key not in seen:
             unique.append(item)
             seen.add(key)
-    rank = lambda c: (float(c.get("score", 0) or 0), -float(c.get("spread_pct", 100) or 100), int(c.get("open_interest", 0) or 0))
-    stocks = sorted((c for c in unique if c.get("symbol") not in INDEX_SYMBOLS), key=rank, reverse=True)
+
+    def rank(c):
+        meta = c.get("meta") or {}
+        return (
+            float(c.get("score", 0) or 0),
+            -float(c.get("spread_pct", 100) or 100),
+            int(c.get("open_interest", 0) or 0),
+            float(meta.get("move_pct", 0.0) or 0.0),
+        )
+
+    ranked_stocks = sorted((c for c in unique if c.get("symbol") not in INDEX_SYMBOLS), key=rank, reverse=True)
+    if apply_sector_filter:
+        deduped_stocks = []
+        seen_sectors = set()
+        for c in ranked_stocks:
+            sym = c.get("symbol")
+            sector = _stock_sector(sym)
+            if sector and sector in seen_sectors:
+                print(f"🛡️ BTST Sector Filter: Skipping {sym} ({sector}) - max 1 per correlated group")
+                continue
+            deduped_stocks.append(c)
+            if sector:
+                seen_sectors.add(sector)
+        stocks = deduped_stocks
+    else:
+        stocks = ranked_stocks
+
     indices = sorted((c for c in unique if c.get("symbol") in INDEX_SYMBOLS), key=rank, reverse=True)
     selected = ([c for c in stocks if c.get("option_type") == "CE"][:2] +
                 [c for c in stocks if c.get("option_type") == "PE"][:2])
     selected += [c for c in stocks if c not in selected][:4 - len(selected)]
     selected += indices[:1]
     selected += [c for c in stocks if c not in selected][:5 - len(selected)]
-    return copy.deepcopy(selected[:5])
+    selected = selected[:5]
+
+    if max_total_gap_risk is not None and max_total_gap_risk > 0:
+        capped = []
+        used_gap_risk = 0.0
+        for c in selected:
+            gr = c.get("gap_risk")
+            if gr is None:
+                entry = float(c.get("entry_price", c.get("ltp", 0)) or 0)
+                qty = float(c.get("recommended_qty", 0) or 0) * float(c.get("lot_size", 0) or 0)
+                gr = qty * entry * rules.BTST_GAP_LOSS_PCT / 100.0
+            gr = float(gr or 0.0)
+            if capped and (used_gap_risk + gr) > max_total_gap_risk:
+                print(
+                    f"🛡️ BTST Portfolio Risk Cap: Skipping {c.get('symbol')} {c.get('option_symbol')} "
+                    f"(gap risk ₹{gr:,.0f} would push total ₹{used_gap_risk + gr:,.0f} > ₹{max_total_gap_risk:,.0f} cap)."
+                )
+                continue
+            capped.append(c)
+            used_gap_risk += gr
+        selected = capped
+
+    return copy.deepcopy(selected)
 
 
 def batch_path(log_dir, scan_date):

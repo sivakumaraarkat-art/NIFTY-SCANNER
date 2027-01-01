@@ -33,7 +33,7 @@ import time
 import os
 import glob
 import re
-from datetime import datetime, time as time_type, timedelta
+from datetime import datetime, time as time_type, timedelta, timezone
 from pathlib import Path
 from typing import Dict, List, Any, Optional
 
@@ -58,6 +58,7 @@ try:
         is_high_volatility_environment,
         get_time_based_risk_adjustment,
         get_india_vix,
+        get_sector_group,
     )
 except ImportError:
     from options_data_provider import (
@@ -70,12 +71,21 @@ except ImportError:
         is_high_volatility_environment,
         get_time_based_risk_adjustment,
         get_india_vix,
+        get_sector_group,
     )
 
 try:
     from src.scanners import strategy_rules as rules
 except ImportError:
     import strategy_rules as rules  # type: ignore[no-redef]
+
+
+IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def now_ist() -> datetime:
+    """Current IST wall-clock time as a naive datetime (immune to UTC server TZ)."""
+    return datetime.now(IST).replace(tzinfo=None)
 
 
 # ──────────────────────────────────────────────────────────────
@@ -92,7 +102,7 @@ def load_nse_holidays() -> set:
 
 def is_trading_day() -> bool:
     """Check if today is a valid NSE trading day."""
-    today = datetime.now()
+    today = now_ist()
     today_date = today.date()
     # Special exemption for Diwali Muhurat Trading on Sunday, Nov 8, 2026
     if today_date == datetime(2026, 11, 8).date():
@@ -111,14 +121,12 @@ def cleanup_old_logs(log_dir: Path = ROOT / "logs", days_to_keep: int = 30) -> N
     """Delete log files older than specified days."""
     if not log_dir.exists():
         return
-    now = datetime.now()
-    cutoff = now - timedelta(days=days_to_keep)
+    cutoff_ts = time.time() - days_to_keep * 86400.0
     deleted_count = 0
     try:
         for log_file in log_dir.glob("*.json"):
             try:
-                file_mtime = datetime.fromtimestamp(log_file.stat().st_mtime)
-                if file_mtime < cutoff:
+                if log_file.stat().st_mtime < cutoff_ts:
                     log_file.unlink()
                     deleted_count += 1
             except Exception:
@@ -130,8 +138,8 @@ def cleanup_old_logs(log_dir: Path = ROOT / "logs", days_to_keep: int = 30) -> N
 
 
 def is_market_hours() -> bool:
-    """Check if current time is within market operating window."""
-    now = datetime.now().time()
+    """Check if current time is within market operating window (IST)."""
+    now = now_ist().time()
     return time_type(9, 15) <= now <= time_type(15, 30)
 
 
@@ -144,7 +152,7 @@ def ensure_fresh_news_scanner(log_dir: Path, max_age_minutes: int = 45) -> None:
     needs_refresh = True
     if news_files:
         latest = max(news_files, key=lambda f: f.stat().st_mtime)
-        age_minutes = (datetime.now() - datetime.fromtimestamp(latest.stat().st_mtime)).total_seconds() / 60.0
+        age_minutes = (time.time() - latest.stat().st_mtime) / 60.0
         if age_minutes < max_age_minutes:
             needs_refresh = False
 
@@ -178,7 +186,7 @@ def get_latest_news_symbols(log_dir: Path) -> list:
         print("⚠️ [INTEGRATION] No news logs found - returning empty list (movers will be used)")
         return []
     latest_file = max(news_files, key=lambda f: f.stat().st_mtime)
-    file_age_hours = (datetime.now() - datetime.fromtimestamp(latest_file.stat().st_mtime)).total_seconds() / 3600
+    file_age_hours = (time.time() - latest_file.stat().st_mtime) / 3600.0
     if file_age_hours > 36.0:
         print(f"⚠️  [INTEGRATION] News log {latest_file.name} is {file_age_hours:.1f}h old (expired > 36h). Ignoring stale news.")
         return []
@@ -257,6 +265,7 @@ def get_latest_news_symbols(log_dir: Path) -> list:
                 "is_verified": is_verified,
                 "age_hours": age_hours,
                 "credibility": cred_badge,
+                "is_news_candidate": True,
             }
             symbols_with_sentiment.append((sym, sent, final_conviction, meta))
 
@@ -272,8 +281,8 @@ def session_vwap_from_candles(kite, token) -> float:
     if kite is None or not token:
         return 0.0
     try:
-        today = datetime.now().date()
-        rows = kite.historical_data(token, datetime.combine(today, time_type(9, 15)), datetime.now(), "minute")
+        now = now_ist()
+        rows = kite.historical_data(token, datetime.combine(now.date(), time_type(9, 15)), now, "minute")
         num = sum((float(r["high"]) + float(r["low"]) + float(r["close"])) / 3 * float(r.get("volume", 0)) for r in rows)
         den = sum(float(r.get("volume", 0)) for r in rows)
         return num / den if den > 0 else 0.0
@@ -291,11 +300,18 @@ def keep_strong_movers(kite, candidates: list) -> list:
         print(f"⚠️ [MIN MOVE] No stock prices ({type(e).__name__}): no new trades this scan.")
         return []
     kept = []
+    kept_syms = set()
     for c in candidates:
         q = quotes.get(f"NSE:{c[0]}") or {}
-        if rules.intraday_move_ok(c[1], q.get("last_price") or 0, (q.get("ohlc") or {}).get("close") or 0):
-            kept.append(c)
-    out = [c[0] for c in candidates if c not in kept]
+        ltp = q.get("last_price") or 0
+        pc = (q.get("ohlc") or {}).get("close") or 0
+        if rules.intraday_move_ok(c[1], ltp, pc):
+            meta = dict(c[3]) if len(c) > 3 and isinstance(c[3], dict) else {}
+            if pc > 0:
+                meta["move_pct"] = round(abs((ltp - pc) / pc * 100.0), 2)
+            kept.append((c[0], c[1], c[2], meta))
+            kept_syms.add(c[0])
+    out = [c[0] for c in candidates if c[0] not in kept_syms]
     if out:
         print(f"🛡️ [MIN MOVE] Skipped, moved less than {rules.INTRADAY_MIN_MOVE_PCT:g}% in the trade's direction: {', '.join(out)}")
     return kept
@@ -344,19 +360,20 @@ def get_live_market_movers(kite, nfo_instruments, top_n=8) -> list:
                     and 70 + abs(pct) * 5 + vol_boost >= 80):
                 vwap = session_vwap_from_candles(kite, q.get("instrument_token"))
 
+            mover_meta = {"is_news_candidate": False, "move_pct": round(abs(pct), 2)}
             if pct >= 0.3 and range_pos >= 60:
                 if not rules.vwap_confirms("BULLISH", ltp, vwap):
                     continue
                 tag = "BULLISH 🚀 (Top Gainer + High Volume Surge)" if vol >= 500000 else "BULLISH 🚀 (Technical Breakout)"
-                bullish.append((name, tag, int(min(96, 70 + pct * 5 + vol_boost))))
+                bullish.append((name, tag, int(min(96, 70 + pct * 5 + vol_boost)), mover_meta))
             elif pct <= -0.3 and range_pos <= 40:
                 if not rules.vwap_confirms("BEARISH", ltp, vwap):
                     continue
                 tag = "BEARISH ⚠️ (Top Breakdown + Heavy Sell Volume)" if vol >= 500000 else "BEARISH ⚠️ (Technical Breakdown)"
-                bearish.append((name, tag, int(min(96, 70 + abs(pct) * 5 + vol_boost))))
+                bearish.append((name, tag, int(min(96, 70 + abs(pct) * 5 + vol_boost)), mover_meta))
 
-        bullish.sort(key=lambda x: x[2], reverse=True)
-        bearish.sort(key=lambda x: x[2], reverse=True)
+        bullish.sort(key=lambda x: (x[2], x[3]["move_pct"]), reverse=True)
+        bearish.sort(key=lambda x: (x[2], x[3]["move_pct"]), reverse=True)
 
         return bullish[:top_n] + bearish[:top_n]
     except Exception as e:
@@ -364,70 +381,9 @@ def get_live_market_movers(kite, nfo_instruments, top_n=8) -> list:
         return []
 
 
-SECTOR_MAP = {
-    # Life Insurance
-    "HDFCLIFE": "LIFE_INSURANCE", "ICICILIFE": "LIFE_INSURANCE", "ICICIPRULI": "LIFE_INSURANCE",
-    "SBILIFE": "LIFE_INSURANCE", "MFSL": "LIFE_INSURANCE", "LICI": "LIFE_INSURANCE",
-
-    # Private Banks
-    "HDFCBANK": "BANK_PVT", "ICICIBANK": "BANK_PVT", "AXISBANK": "BANK_PVT", "KOTAKBANK": "BANK_PVT",
-    "INDUSINDBK": "BANK_PVT", "BANDHANBNK": "BANK_PVT", "FEDERALBNK": "BANK_PVT",
-    "IDFCFIRSTB": "BANK_PVT", "RBLBANK": "BANK_PVT", "CUB": "BANK_PVT",
-
-    # PSU Banks
-    "SBIN": "BANK_PSU", "PNB": "BANK_PSU", "BANKBARODA": "BANK_PSU", "CANBK": "BANK_PSU",
-    "UNIONBANK": "BANK_PSU", "BANKINDIA": "BANK_PSU", "INDIANB": "BANK_PSU",
-
-    # NBFC / Financials
-    "BAJFINANCE": "NBFC", "BAJAJFINSV": "NBFC", "CHOLAFIN": "NBFC", "SHRIRAMFIN": "NBFC",
-    "MUTHOOTFIN": "NBFC", "MANAPPURAM": "NBFC", "RECLTD": "NBFC", "PFC": "NBFC",
-    "LTF": "NBFC", "ABCAPITAL": "NBFC", "POLICYBZR": "FINTECH",
-
-    # IT / Technology
-    "TCS": "IT", "INFY": "IT", "HCLTECH": "IT", "WIPRO": "IT", "TECHM": "IT",
-    "LTIM": "IT", "PERSISTENT": "IT", "COFORGE": "IT", "MPHASIS": "IT", "LTTS": "IT", "OFSS": "IT",
-
-    # Auto & Auto Ancillaries
-    "MARUTI": "AUTO", "TATAMOTORS": "AUTO", "M&M": "AUTO", "BAJAJ-AUTO": "AUTO",
-    "HEROMOTOCO": "AUTO", "EICHERMOT": "AUTO", "TVSMOTOR": "AUTO", "ASHOKLEY": "AUTO",
-    "MOTHERSON": "AUTO_ANCILLARY", "BHARATFORG": "AUTO_ANCILLARY", "HYUNDAI": "AUTO",
-    "ATHERENERG": "AUTO", "BOSCHLTD": "AUTO_ANCILLARY",
-
-    # Metals & Mining
-    "TATASTEEL": "METALS", "JSWSTEEL": "METALS", "HINDALCO": "METALS", "VEDL": "METALS",
-    "JINDALSTEL": "METALS", "NATIONALUM": "METALS", "NMDC": "METALS", "SAIL": "METALS",
-    "COALINDIA": "MINING",
-
-    # Pharma & Healthcare
-    "SUNPHARMA": "PHARMA", "DRREDDY": "PHARMA", "CIPLA": "PHARMA", "DIVISLAB": "PHARMA",
-    "LUPIN": "PHARMA", "AUROPHARMA": "PHARMA", "ALKEM": "PHARMA", "ZYDUSLIFE": "PHARMA",
-    "TORNTPHARM": "PHARMA", "BIOCON": "PHARMA", "GLENMARK": "PHARMA", "APOLLOHOSP": "HEALTHCARE",
-
-    # FMCG & Consumption
-    "ITC": "FMCG", "HINDUNILVR": "FMCG", "NESTLEIND": "FMCG", "BRITANNIA": "FMCG",
-    "DABUR": "FMCG", "MARICO": "FMCG", "TATACONSUM": "FMCG", "GODREJCP": "FMCG", "COLPAL": "FMCG",
-
-    # Oil, Gas & Energy
-    "RELIANCE": "OIL_GAS", "ONGC": "OIL_GAS", "IOC": "OIL_GAS", "BPCL": "OIL_GAS",
-    "HPCL": "OIL_GAS", "GAIL": "OIL_GAS", "PETRONET": "OIL_GAS", "OIL": "OIL_GAS",
-
-    # Power & Capital Goods / Infra
-    "NTPC": "POWER", "POWERGRID": "POWER", "TATAPOWER": "POWER", "ADANIGREEN": "POWER",
-    "ADANIPOWER": "POWER", "NHPC": "POWER", "BHEL": "CAPITAL_GOODS", "LT": "INFRA",
-    "SIEMENS": "CAPITAL_GOODS", "ABB": "CAPITAL_GOODS", "CGPOWER": "CAPITAL_GOODS",
-
-    # Electronics & EMS
-    "KAYNES": "EMS", "SYRMA": "EMS", "DIXON": "EMS", "AMBER": "EMS",
-
-    # Telecom & Internet
-    "BHARTIARTL": "TELECOM", "IDEA": "TELECOM", "INDUSTOWER": "TELECOM",
-    "TRENT": "RETAIL", "DMART": "RETAIL", "ZOMATO": "INTERNET", "SWIGGY": "INTERNET",
-}
-
-
 def get_stock_sector(symbol: str) -> Optional[str]:
-    """Return canonical sector slug for an F&O stock, or None if unmapped."""
-    return SECTOR_MAP.get(symbol.upper().strip()) if symbol else None
+    """Return canonical sector slug from shared SECTOR_CORRELATION_GROUPS, or None if unmapped."""
+    return get_sector_group(symbol) if symbol else None
 
 
 # ──────────────────────────────────────────────────────────────
@@ -601,7 +557,7 @@ def print_powerful_sl_results(
     print("\n" + "=" * 100)
     print("⚡ INTRADAY OPTIONS SCANNER — POWERFUL 4-LAYER SL STRATEGY".center(100))
     print("=" * 100)
-    print(f"\n📅 {datetime.now().strftime('%d-%b-%Y %H:%M %p')}")
+    print(f"\n📅 {now_ist().strftime('%d-%b-%Y %H:%M %p')}")
     print(f"⚠️  Intraday execution window: 9:50 AM - 3:25 PM IST")
     print(f"✅ Market hours check: {is_market_hours()}")
     print(f"🛡️  Max Trades Allowed in this scan: {max_candidates}\n")
@@ -660,15 +616,16 @@ def print_powerful_sl_results(
         fresh_candidates.append(c)
 
     if len(fresh_candidates) < max_candidates:
-        # Guarantee 2 strikes: Fill only with safe candidates that don't violate loss/open rules
+        # Backfill only with safe candidates that respect already-traded, loss, and open rules
         seen_fresh = {c.get("option_symbol") for c in fresh_candidates}
         for c in candidates:
             opt_sym = c.get("option_symbol")
             sym = c.get("symbol")
-            score = c.get("score", 0)
             if opt_sym in banned_exact_strikes or opt_sym in open_opts or sym in open_stocks:
                 continue
-            if sym in loss_stocks:
+            if sym in loss_stocks or opt_sym in already_seen_opts:
+                continue
+            if sym in today_stocks and sym not in successful_stocks:
                 continue
             if sym in seen_underlyings_in_candidates:
                 continue
@@ -680,12 +637,18 @@ def print_powerful_sl_results(
                 break
 
     # Dynamic Market Situation & Technical Selection:
-    # Not mandatory 1 CE + 1 PE! It can dynamically give 2 CEs on a bullish market,
-    # 2 PEs on a bearish market, or 1 CE + 1 PE on a two-way market based on purest technical strength.
-    # Same sector is permitted if setups have strong conviction (Score >= 90) and high volume.
+    # Rank verified news/repeated conviction first, align with regime (+5), and break ties on live move_pct.
     def sort_key(c):
-        is_news = "Top Gainer" not in c.get("sentiment_catalyst", "") and "Top Breakdown" not in c.get("sentiment_catalyst", "")
-        is_repeated = "REPEATED CONVICTION" in c.get("sentiment_catalyst", "") or bool((c.get("meta") or {}).get("sustained_conviction", False))
+        meta = c.get("meta") or {}
+        catalyst = str(c.get("sentiment_catalyst", ""))
+        if "is_news_candidate" in meta:
+            is_news = bool(meta["is_news_candidate"])
+        else:
+            is_news = not any(
+                tag in catalyst
+                for tag in ("Top Gainer", "Top Breakdown", "Technical Breakout", "Technical Breakdown")
+            )
+        is_repeated = "REPEATED CONVICTION" in catalyst or bool(meta.get("sustained_conviction", False))
         priority = 50 if is_repeated else (30 if is_news else 0)
 
         # Market trend alignment (+5 bonus for trading in harmony with market regime)
@@ -696,7 +659,7 @@ def print_powerful_sl_results(
         elif "BEARISH" in market_regime and opt_type == "PE":
             regime_bonus = 5
 
-        return priority + c.get("score", 0) + regime_bonus
+        return (priority + c.get("score", 0) + regime_bonus, float(meta.get("move_pct", 0.0)))
 
     sorted_candidates = sorted(fresh_candidates, key=sort_key, reverse=True)
 
@@ -727,9 +690,10 @@ def print_powerful_sl_results(
             continue
 
         sector = get_stock_sector(sym)
-        # If sector already represented in this batch, allow only if good conviction (Score >= 90)
-        if sector and sector in seen_sectors and score < 90:
-            print(f"ℹ️ DIVERSIFICATION: Skipping secondary {sym} (Score {score}) because sector '{sector}' already selected with higher conviction.")
+        if not sector:
+            print(f"ℹ️ SECTOR MAP: {sym} is unmapped in SECTOR_CORRELATION_GROUPS; proceeding without sector cap.")
+        elif sector in seen_sectors:
+            print(f"ℹ️ DIVERSIFICATION: Skipping secondary {sym} (Score {score}) because sector '{sector}' is already selected.")
             continue
         selected.append(c)
         seen_underlying_in_final.add(sym)
@@ -742,7 +706,7 @@ def print_powerful_sl_results(
     pe_count = sum(1 for c in selected if str(c.get("option_type", "")).upper() == "PE")
     print(f"📊 Market Regime: {market_regime} | Selected Allocation: {ce_count} CE / {pe_count} PE (Dynamic Technical Alignment)\n")
 
-    now_time = datetime.now().time()
+    now_time = now_ist().time()
     is_late_session = now_time >= time_type(14, 30)
     if is_late_session:
         print(f"⚡ [LATE-SESSION SCALP MODE ACTIVE] Entry after 2:30 PM: T1 calibrated to +7% scalp, SL tightened to -5% for 3:25 PM EOD square-off.")
@@ -945,7 +909,7 @@ def parse_args() -> argparse.Namespace:
 def export_scan_config(args, result_count: int, symbols_scanned: list[str]) -> dict:
     """Export scan configuration for audit trail."""
     return {
-        "timestamp": datetime.now().isoformat(),
+        "timestamp": datetime.now(IST).isoformat(),
         "script": "run_options_intraday_scan_powerful_sl",
         "symbols_scanned": symbols_scanned,
         "num_symbols": len(symbols_scanned),
@@ -958,7 +922,7 @@ def export_scan_config(args, result_count: int, symbols_scanned: list[str]) -> d
 
 def save_execution_log(args, results: list[dict[str, Any]], log_dir: Path = ROOT / "logs") -> Path:
     """Persist every completed scan, including runs with no qualified candidates."""
-    scan_datetime = datetime.now().astimezone()
+    scan_datetime = datetime.now(IST)
     scan_time = scan_datetime.isoformat(timespec="seconds")
     for candidate in results:
         candidate["signal_time"] = scan_time
@@ -997,12 +961,13 @@ def main():
         print("    Intraday scanner only runs on trading days. Please try again tomorrow.\n")
         return
 
-    today_str = datetime.now().strftime("%Y%m%d")
+    now = now_ist()
+    today_str = now.strftime("%Y%m%d")
     kite = get_kite_client()
     stats = get_today_intraday_trade_stats(ROOT / "logs", today_str, refresh_trade_state(kite, today_str))
 
     max_allowed_sl = args.max_sl_per_day  # Configurable circuit breaker threshold
-    now_time = datetime.now().time()
+    now_time = now.time()
     is_morning_session = now_time < time_type(12, 0)
     morning_cap = 5  # Max 5 trades in morning (09:50 - 11:50) to reserve at least 5 for afternoon (12:00 - 15:00)
 
@@ -1095,8 +1060,12 @@ def main():
             m_dir = "BULLISH" if "BULLISH" in m_item[1] else "BEARISH"
             if n_dir == m_dir:
                 boosted_score = min(98, max(n_item[2], m_item[2]) + 5)
-                n_meta = n_item[3] if len(n_item) > 3 else {}
+                n_meta = dict(n_item[3]) if len(n_item) > 3 and isinstance(n_item[3], dict) else {}
+                m_meta = m_item[3] if len(m_item) > 3 and isinstance(m_item[3], dict) else {}
                 n_meta["dual_confirmed"] = True
+                n_meta["is_news_candidate"] = True
+                if "move_pct" in m_meta:
+                    n_meta["move_pct"] = m_meta["move_pct"]
                 combined.append((sym, f"{n_dir} 🚀 [DUAL CONFIRMED: News + Volume Technicals]", boosted_score, n_meta))
                 seen_syms.add(sym)
 
@@ -1119,7 +1088,7 @@ def main():
             sym = item[0]
             label = item[1]
             score = item[2]
-            meta = item[3] if len(item) > 3 else {}
+            meta = dict(item[3]) if len(item) > 3 and isinstance(item[3], dict) else {}
             prior_runs = appearance_counts.get(sym, 0)
             if prior_runs >= 1:
                 score = min(98, score + 8)
@@ -1154,6 +1123,7 @@ def main():
         include_nifty=False,
         account_size=args.account_size,
         min_score=args.min_score,
+        apply_sector_filter=False,
     )
 
     if not resolved:
@@ -1196,9 +1166,19 @@ def main():
                 adj_c["target_1"] = adj_c["t1"]
                 adj_c["target_2"] = adj_c["t2"]
 
-        # Apply size multiplier
+        # Apply size multiplier and re-check against 1% intraday risk budget after any SL widening
         orig_lots = adj_c.get("recommended_qty", 1)
-        adj_lots = max(1, int(orig_lots * time_adj["size_multiplier"]))
+        lot_sz = adj_c.get("lot_size", 1)
+        budget = args.account_size * 0.01
+        risk_per_lot_adj = adj_sl_risk * lot_sz
+        max_budget_lots = int(budget // risk_per_lot_adj) if risk_per_lot_adj > 0 else orig_lots
+        if max_budget_lots <= 0:
+            print(
+                f"⚠️ SKIPPED: {adj_c['symbol']} {adj_c['option_symbol']} adjusted 1 lot risks ₹{risk_per_lot_adj:,.0f} "
+                f"(> ₹{budget:,.0f} 1% intraday budget after {time_adj['sl_multiplier']}x SL adj)."
+            )
+            continue
+        adj_lots = min(max_budget_lots, max(1, int(orig_lots * time_adj["size_multiplier"])))
         adj_c["recommended_qty"] = adj_lots
         adj_c["total_shares"] = adj_lots * adj_c.get("lot_size", 1)
         adj_c["capital_needed"] = round(adj_c["total_shares"] * adj_c["entry_price"], 2)

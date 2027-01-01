@@ -44,6 +44,12 @@ except ImportError:
     import strategy_rules as rules  # type: ignore[no-redef]
 
 _LOG_DIR = Path(__file__).resolve().parents[2] / "logs"
+IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
+
+
+def now_ist() -> datetime.datetime:
+    """Current IST wall-clock time as a naive datetime (immune to UTC server TZ)."""
+    return datetime.datetime.now(IST).replace(tzinfo=None)
 
 # Known Index Spot symbol mappings on Kite
 INDEX_MAP = {
@@ -161,26 +167,35 @@ def pick_correct_expiry(
 # ─── P5: SECTOR CORRELATION MAP ───
 # Used to limit exposure to correlated sectors
 SECTOR_CORRELATION_GROUPS = {
-    "BANK_PVT": ["HDFCBANK", "ICICIBANK", "AXISBANK", "KOTAKBANK", "INDUSINDBK", "BANDHANBNK", "FEDERALBNK", "IDFCFIRSTB", "RBLBANK", "CUB"],
+    "LIFE_INSURANCE": ["HDFCLIFE", "ICICILIFE", "ICICIPRULI", "SBILIFE", "MFSL", "LICI", "ICICIGI", "STARHEALTH"],
+    "BANK_PVT": ["HDFCBANK", "ICICIBANK", "AXISBANK", "KOTAKBANK", "INDUSINDBK", "BANDHANBNK", "FEDERALBNK", "IDFCFIRSTB", "RBLBANK", "CUB", "YESBANK", "AUBANK", "UJJIVANSFB"],
     "BANK_PSU": ["SBIN", "PNB", "BANKBARODA", "CANBK", "UNIONBANK", "BANKINDIA", "INDIANB"],
-    "NBFC": ["BAJFINANCE", "BAJAJFINSV", "CHOLAFIN", "SHRIRAMFIN", "MUTHOOTFIN", "MANAPPURAM", "RECLTD", "PFC", "LTF", "ABCAPITAL"],
-    "IT": ["TCS", "INFY", "HCLTECH", "WIPRO", "TECHM", "LTIM", "PERSISTENT", "COFORGE", "MPHASIS", "LTTS", "OFSS"],
-    "AUTO": ["MARUTI", "TATAMOTORS", "M&M", "BAJAJ-AUTO", "HEROMOTOCO", "EICHERMOT", "TVSMOTOR", "ASHOKLEY", "HYUNDAI", "ATHERENERG"],
-    "AUTO_ANCILLARY": ["MOTHERSON", "BHARATFORG", "BOSCHLTD"],
-    "METALS": ["TATASTEEL", "JSWSTEEL", "HINDALCO", "VEDL", "JINDALSTEL", "NATIONALUM"],
-    "PHARMA": ["SUNPHARMA", "DRREDDY", "CIPLA", "DIVISLAB", "LUPIN", "AUROPHARMA", "ALKEM", "ZYDUSLIFE", "TORNTPHARM", "BIOCON", "GLENMARK"],
-    "FMCG": ["ITC", "HINDUNILVR", "NESTLEIND", "BRITANNIA", "DABUR", "MARICO", "TATACONSUM", "GODREJCP", "COLPAL"],
-    "OIL_GAS": ["RELIANCE", "ONGC", "IOC", "BPCL", "HPCL", "GAIL", "PETRONET", "OIL"],
-    "POWER": ["NTPC", "POWERGRID", "TATAPOWER", "ADANIGREEN", "ADANIPOWER", "NHPC"],
-    "CAPITAL_GOODS": ["BHEL", "SIEMENS", "ABB", "CGPOWER"],
-    "INFRA": ["LT"],
+    "NBFC": ["BAJFINANCE", "BAJAJFINSV", "CHOLAFIN", "SHRIRAMFIN", "MUTHOOTFIN", "MANAPPURAM", "RECLTD", "PFC", "LTF", "ABCAPITAL", "LICHSGFIN", "PNBHOUSING", "HUDCO", "IIFL", "POONAWALLA", "M&MFIN", "JIOFIN", "SBICARD", "IREDA"],
+    "FINTECH": ["POLICYBZR", "PAYTM"],
+    "BROKING_AMC": ["ANGELONE", "CDSL", "BSE", "MCX", "KFINTECH", "CAMS", "360ONE", "MOTILALOFS", "HDFCAMC", "NAM-INDIA", "ANANDRATHI", "NUVAMA"],
+    "IT": ["TCS", "INFY", "HCLTECH", "WIPRO", "TECHM", "LTIM", "PERSISTENT", "COFORGE", "MPHASIS", "LTTS", "OFSS", "KPITTECH", "TATAELXSI", "CYIENT"],
+    "AUTO": ["MARUTI", "TATAMOTORS", "M&M", "BAJAJ-AUTO", "HEROMOTOCO", "EICHERMOT", "TVSMOTOR", "ASHOKLEY", "HYUNDAI", "ATHERENERG", "ESCORTS"],
+    "AUTO_ANCILLARY": ["MOTHERSON", "BHARATFORG", "BOSCHLTD", "SONACOMS", "UNOMINDA", "EXIDEIND", "BALKRISIND", "MRF", "APOLLOTYRE", "TIINDIA"],
+    "DEFENCE": ["HAL", "MAZDOCK", "BEL", "BDL", "COCHINSHIP", "DATAPATTNS", "SOLARINDS", "ASTRAMICRO"],
+    "RENEWABLES": ["PREMIERENE", "WAAREEENER", "SUZLON", "INOXWIND"],
+    "METALS": ["TATASTEEL", "JSWSTEEL", "HINDALCO", "VEDL", "JINDALSTEL", "NATIONALUM", "SAIL", "HINDCOPPER", "APLAPOLLO"],
+    "PHARMA": ["SUNPHARMA", "DRREDDY", "CIPLA", "DIVISLAB", "LUPIN", "AUROPHARMA", "ALKEM", "ZYDUSLIFE", "TORNTPHARM", "BIOCON", "GLENMARK", "LAURUSLABS", "GRANULES", "SYNGENE", "IPCALAB", "GLAND"],
+    "HEALTHCARE": ["APOLLOHOSP", "FORTIS", "MAXHEALTH", "LALPATHLAB", "METROPOLIS"],
+    "FMCG": ["ITC", "HINDUNILVR", "NESTLEIND", "BRITANNIA", "DABUR", "MARICO", "TATACONSUM", "GODREJCP", "COLPAL", "PATANJALI", "UNITDSPR", "RADICO", "VBL"],
+    "OIL_GAS": ["RELIANCE", "ONGC", "IOC", "BPCL", "HPCL", "GAIL", "PETRONET", "OIL", "IGL", "MGL", "ATGL", "GUJGAS", "GUJGASLTD"],
+    "POWER": ["NTPC", "POWERGRID", "TATAPOWER", "ADANIGREEN", "ADANIPOWER", "NHPC", "ADANIENSOL", "TORNTPOWER", "CESC", "JSWENERGY", "SJVN", "IEX"],
+    "CAPITAL_GOODS": ["BHEL", "SIEMENS", "ABB", "CGPOWER", "CUMMINSIND", "THERMAX"],
+    "CABLES_ELECTRICALS": ["POLYCAB", "KEI", "HAVELLS", "CROMPTON", "VOLTAS", "BLUESTARCO", "APARINDS"],
+    "INFRA": ["LT", "ADANIPORTS", "ADANIENT", "RVNL", "IRCON", "NBCC", "NCC", "GMRAIRPORT", "CONCOR"],
     "EMS": ["KAYNES", "SYRMA", "DIXON", "AMBER"],
     "TELECOM": ["BHARTIARTL", "IDEA", "INDUSTOWER"],
-    "RETAIL": ["TRENT", "DMART"],
-    "INTERNET": ["ZOMATO", "SWIGGY"],
+    "RETAIL": ["TRENT", "DMART", "VMM", "TITAN", "KALYANKJIL", "PAGEIND", "ABFRL"],
+    "HOTELS_TRAVEL": ["INDHOTEL", "INDIGO", "IRCTC"],
+    "INTERNET": ["ZOMATO", "ETERNAL", "SWIGGY", "NAUKRI", "NYKAA", "DELHIVERY"],
     "MINING": ["COALINDIA", "NMDC"],
     "CEMENT": ["ULTRACEMCO", "SHREECEM", "AMBUJACEM", "ACC", "DALBHARAT", "JKCEMENT", "RAMCOCEM"],
-    "CHEMICALS": ["PIDILITIND", "ASIANPAINT", "BERGER", "KANSAINER", "DIXON", "NAVINFLUOR", "SRF", "ATUL", "GUJGAS", "DEEPAKNTR"],
+    "CHEMICALS": ["PIDILITIND", "ASIANPAINT", "BERGER", "KANSAINER", "NAVINFLUOR", "SRF", "ATUL", "DEEPAKNTR", "ACUTAAS", "AARTIIND", "CHAMBLFERT", "TATACHEM", "UPL", "PIIND", "GNFC", "COROMANDEL"],
+    "REALTY": ["DLF", "GODREJPROP", "OBEROIRLTY", "PRESTIGE", "LODHA", "PHOENIXLTD"],
 }
 
 
@@ -271,8 +286,8 @@ def is_high_volatility_environment(
 
 
 def get_time_based_risk_adjustment() -> Dict[str, float]:
-    """Get risk adjustments based on time of day."""
-    now = datetime.datetime.now().time()
+    """Get risk adjustments based on time of day (IST)."""
+    now = now_ist().time()
 
     # Early morning (9:15-10:00): High noise, widen SL, reduce size
     if now <= datetime.time(10, 0):
@@ -469,7 +484,7 @@ _NFO_CACHE_DATE = None
 def get_nfo_instruments(kite: Optional[Any], cache_dir: Path = Path("logs")) -> List[dict]:
     """Retrieve NFO, BFO and MCX instruments, caching daily in memory and on disk."""
     global _NFO_CACHE, _NFO_CACHE_DATE
-    today = datetime.date.today()
+    today = now_ist().date()
 
     if _NFO_CACHE is not None and _NFO_CACHE_DATE == today:
         return _NFO_CACHE
@@ -698,7 +713,7 @@ def is_realized_volatility_too_high(realized_volatility: float) -> bool:
 
 def get_realized_vol(kite: Any, symbol: str, spot_quotes: Optional[Dict[str, Any]] = None) -> Optional[float]:
     """Correctly annualised realised volatility (%), cached per symbol per day in logs/."""
-    today_str = datetime.date.today().strftime("%Y%m%d")
+    today_str = now_ist().date().strftime("%Y%m%d")
     cache_path = _LOG_DIR / f"rv_cache_{today_str}.json"
     cache: Dict[str, Any] = {}
     try:
@@ -715,7 +730,7 @@ def get_realized_vol(kite: Any, symbol: str, spot_quotes: Optional[Dict[str, Any
         q = (spot_quotes or {}).get(spot_key) or kite.quote([spot_key]).get(spot_key, {})
         token = q.get("instrument_token")
         if token:
-            end_dt = datetime.datetime.combine(datetime.date.today(), datetime.time(0, 0))
+            end_dt = datetime.datetime.combine(now_ist().date(), datetime.time(0, 0))
             start_dt = end_dt - datetime.timedelta(days=30)
             rv = rules.realized_vol_pct(kite.historical_data(token, start_dt, end_dt, "5minute"))
     except Exception:
@@ -748,7 +763,7 @@ def resolve_option_candidate(
     symbol = symbol.strip().upper()
     is_index = symbol in INDEX_MAP
     is_crude = "CRUDE" in symbol
-    today = datetime.date.today()
+    today = now_ist().date()
 
     # Resolve spot / underlying price key
     if is_crude:
@@ -779,17 +794,8 @@ def resolve_option_candidate(
             print(f"⚠️ Could not fetch spot price for {symbol}: {e}")
 
     if spot_price <= 0:
-        fallback_spots = {
-            "NIFTY": 24200.0, "BANKNIFTY": 51500.0, "SENSEX": 79500.0, "FINNIFTY": 23500.0,
-            "MIDCPNIFTY": 12500.0, "RELIANCE": 1280.0, "TCS": 4050.0, "HDFCBANK": 1720.0,
-            "INFY": 1850.0, "ICICIBANK": 1260.0, "SBIN": 820.0, "BHARTIARTL": 1600.0,
-            "ITC": 480.0, "KOTAKBANK": 1780.0, "LT": 3600.0, "AXISBANK": 1180.0,
-            "BAJFINANCE": 6900.0, "MARUTI": 11500.0, "SUNPHARMA": 1800.0, "TITAN": 3250.0,
-            "BPCL": 310.0, "VEDL": 470.0, "TATASTEEL": 150.0, "HINDALCO": 680.0,
-            "NTPC": 390.0, "POWERGRID": 320.0, "ONGC": 260.0, "IOC": 140.0,
-            "WIPRO": 550.0, "HCLTECH": 1750.0, "CRUDEOIL": 6100.0,
-        }
-        spot_price = fallback_spots.get(symbol, 1000.0)
+        print(f"⚠️ SKIPPED: Could not fetch live spot price for {symbol}. Refusing to guess ATM strike.")
+        return None
 
     contract = None
     tradingsymbol = ""
@@ -820,7 +826,7 @@ def resolve_option_candidate(
             if nearest_exp is None:
                 return None
             t_days = max(1, (nearest_exp - today).days)
-            t_days_frac = rules.days_to_expiry(nearest_exp)
+            t_days_frac = rules.days_to_expiry(nearest_exp, now=now_ist())
             exp_opts = [i for i in sym_opts if i["expiry"] == nearest_exp]
             strikes = sorted(list(set(i["strike"] for i in exp_opts)))
             if strikes:
@@ -835,6 +841,7 @@ def resolve_option_candidate(
     ask_price = 0.0
     spread_pct = 0.0
     open_interest = 0
+    q_info = None
 
     if kite is not None and tradingsymbol:
         try:
@@ -926,11 +933,19 @@ def resolve_option_candidate(
         return None
 
     # Quality Shield 4: Active Contract Volume Shield (skipped in pre-open before 09:15 NFO start)
-    min_vol = 300 if is_btst else 200
-    opt_vol = int(q_info.get("volume", 0)) if isinstance(locals().get("q_info"), dict) else 0
+    # Kite quote["volume"] is traded shares/quantity (lots * lot_size), so scale minimum lots by lot_size.
+    default_min_lots = 10 if is_btst else 5
+    env_lots_key = "OPT_MIN_VOL_LOTS_BTST" if is_btst else "OPT_MIN_VOL_LOTS_INTRADAY"
+    try:
+        min_lots = max(1, int(os.getenv(env_lots_key, os.getenv("OPT_MIN_VOL_LOTS", str(default_min_lots)))))
+    except ValueError:
+        min_lots = default_min_lots
+    min_vol = min_lots * lot_size
+    opt_vol = int(q_info.get("volume", 0)) if isinstance(q_info, dict) else 0
     if not pre_open_mode and not is_crude and opt_vol < min_vol:
         print(
-            f"⚠️ SKIPPED: {symbol} {tradingsymbol} contract volume too low ({opt_vol} contracts < {min_vol}). Illiquid contract."
+            f"⚠️ SKIPPED: {symbol} {tradingsymbol} contract volume too low "
+            f"({opt_vol:,} shares < {min_vol:,} = {min_lots} lots). Illiquid contract."
         )
         return None
 
@@ -963,9 +978,9 @@ def resolve_option_candidate(
         print(f"⚠️ SKIPPED: {symbol} has financial results within {rules.RESULTS_AVOID_DAYS} days. Overnight gap risk.")
         return None
 
-    # Intraday stock options: a buyer pays the ask. The last trade can be minutes old (21-24 Dec-2026: up to 6.3% away),
-    # which put the entry, stop and targets of the paper trade at a price nobody could get.
-    if not is_btst and not is_index and not is_crude and not pre_open_mode:
+    # Stock options (intraday & BTST): a buyer pays the ask. The last trade can be minutes old,
+    # which would put the entry, stop, targets, and gap sizing at an unexecutable price.
+    if not is_index and not is_crude and not pre_open_mode and ask_price > 0:
         option_ltp = ask_price
 
     iv = implied_volatility(option_ltp, spot_price, atm_strike, t_days_frac, r=0.07, opt_type=opt_type)
@@ -1031,25 +1046,7 @@ def resolve_option_candidate(
     if iv * 100 > 35.0:
         warning_flags.append(f"🔥 High IV ({iv*100:.0f}% Vega Risk)")
 
-    risk_per_share = sl_data["sl_risk"]
-    risk_per_lot = risk_per_share * lot_size
     account_risk_budget = account_size * 0.01
-
-    if risk_per_lot > 0:
-        recommended_lots = max(1, int(account_risk_budget / risk_per_lot))
-    else:
-        recommended_lots = 1
-
-    if iv * 100 > 40.0 and recommended_lots > 1:
-        recommended_lots = max(1, recommended_lots // 2)
-
-    # "Less Loss, More Profit" Sizing Rule for High-Lot Size Stocks (1500, 2500, 3000, 4000 shares):
-    # Cap to 1 lot if lot_size >= 2500, and max 2 lots if lot_size >= 1500.
-    # This keeps maximum loss strictly small (under ₹1,000–₹1,500) while delivering asymmetric high profit!
-    if lot_size >= 2500:
-        recommended_lots = 1
-    elif lot_size >= 1500 and recommended_lots > 2:
-        recommended_lots = 2
 
     # ─── NIFTY/SENSEX INDEX OPTIONS: Absolute Points SL Override ───
     is_index_option = symbol in INDEX_MAP
@@ -1104,13 +1101,21 @@ def resolve_option_candidate(
         # Targets from the FINAL stop, so gap protection cannot push reward:risk below 1.5R.
         t1, t2 = rules.btst_targets(option_ltp, sl_data["powerful_sl"])
     elif risk_per_lot > 0:
-        recommended_lots = max(1, int(account_risk_budget / risk_per_lot))
-    if iv * 100 > 40.0 and recommended_lots > 1:
-        recommended_lots = max(1, recommended_lots // 2)
-    if lot_size >= 2500:
+        recommended_lots = int(account_risk_budget // risk_per_lot)
+        if recommended_lots <= 0:
+            print(
+                f"⚠️ SKIPPED: {symbol} {tradingsymbol} 1 lot risks ₹{risk_per_lot:,.0f} "
+                f"(> ₹{account_risk_budget:,.0f} 1% intraday budget)."
+            )
+            return None
+        if iv * 100 > 40.0 and recommended_lots > 1:
+            recommended_lots = max(1, recommended_lots // 2)
+        if lot_size >= 2500:
+            recommended_lots = 1
+        elif lot_size >= 1500 and recommended_lots > 2:
+            recommended_lots = 2
+    else:
         recommended_lots = 1
-    elif lot_size >= 1500 and recommended_lots > 2:
-        recommended_lots = 2
 
     total_shares = recommended_lots * lot_size
     capital_needed = round(total_shares * option_ltp, 2)
@@ -1191,6 +1196,7 @@ def resolve_all_candidates(
     account_size: float = 500000.0,
     min_score: int = 50,
     min_dte: int = 0,
+    apply_sector_filter: bool = True,
 ) -> List[Dict[str, Any]]:
     kite = get_kite_client()
     nfo_instruments = get_nfo_instruments(kite)
@@ -1219,7 +1225,7 @@ def resolve_all_candidates(
 
     results_calendar = None
     if is_btst:
-        results_calendar = rules.load_results_calendar(datetime.date.today(), _LOG_DIR)
+        results_calendar = rules.load_results_calendar(now_ist().date(), _LOG_DIR)
 
     if is_btst and include_nifty:
         # Index BTST only rides a clear trend into the close, in that trend's direction.
@@ -1252,8 +1258,11 @@ def resolve_all_candidates(
             res = resolve_option_candidate(
                 kite, nfo_instruments, idx, idx_sentiment, is_btst=True, account_size=account_size, sentiment_score=idx_score, min_dte=min_dte, spot_quotes=spot_quotes
             )
-            if res and res["score"] >= min_score:
-                results.append(res)
+            if res:
+                if res["score"] >= min_score:
+                    results.append(res)
+                else:
+                    print(f"⚠️ SKIPPED: {res['symbol']} {res['option_symbol']} score {res['score']} < {min_score}")
 
     for item in candidates_list:
         meta = None
@@ -1281,13 +1290,16 @@ def resolve_all_candidates(
             kite, nfo_instruments, sym, sent, is_btst=is_btst, account_size=account_size, sentiment_score=score, meta=meta, min_dte=min_dte, spot_quotes=spot_quotes,
             results_calendar=results_calendar,
         )
-        if cand and cand["score"] >= min_score:
-            results.append(cand)
+        if cand:
+            if cand["score"] >= min_score:
+                results.append(cand)
+            else:
+                print(f"⚠️ SKIPPED: {cand['symbol']} {cand['option_symbol']} score {cand['score']} < {min_score}")
 
     # ─── P5: SECTOR CORRELATION FILTER ───
     # Limit to max 1 position per correlated sector group
     # Sorts by score descending, keeps highest scored per sector
-    if results:
+    if results and apply_sector_filter:
         sector_counts = {}
         filtered_results = []
         for c in sorted(results, key=lambda x: x["score"], reverse=True):

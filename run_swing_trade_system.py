@@ -49,6 +49,34 @@ from stock_universe.cap_classification import (
 )
 
 
+# Swing's own sector list, for the "max 2 per sector" limit. Kept apart from the longer list of the options scanners
+# (30-Dec-2026), so the 10-day plan picks as it did before. A stock not listed here has no sector limit.
+SWING_SECTORS = {
+    "LIFE_INSURANCE": "HDFCLIFE ICICILIFE ICICIPRULI SBILIFE MFSL LICI",
+    "BANK_PVT": "HDFCBANK ICICIBANK AXISBANK KOTAKBANK INDUSINDBK BANDHANBNK FEDERALBNK IDFCFIRSTB RBLBANK CUB",
+    "BANK_PSU": "SBIN PNB BANKBARODA CANBK UNIONBANK BANKINDIA INDIANB",
+    "NBFC": "BAJFINANCE BAJAJFINSV CHOLAFIN SHRIRAMFIN MUTHOOTFIN MANAPPURAM RECLTD PFC LTF ABCAPITAL",
+    "FINTECH": "POLICYBZR",
+    "IT": "TCS INFY HCLTECH WIPRO TECHM LTIM PERSISTENT COFORGE MPHASIS LTTS OFSS",
+    "AUTO": "MARUTI TATAMOTORS M&M BAJAJ-AUTO HEROMOTOCO EICHERMOT TVSMOTOR ASHOKLEY HYUNDAI ATHERENERG",
+    "AUTO_ANCILLARY": "MOTHERSON BHARATFORG BOSCHLTD",
+    "METALS": "TATASTEEL JSWSTEEL HINDALCO VEDL JINDALSTEL NATIONALUM NMDC SAIL",
+    "MINING": "COALINDIA",
+    "PHARMA": "SUNPHARMA DRREDDY CIPLA DIVISLAB LUPIN AUROPHARMA ALKEM ZYDUSLIFE TORNTPHARM BIOCON GLENMARK",
+    "HEALTHCARE": "APOLLOHOSP",
+    "FMCG": "ITC HINDUNILVR NESTLEIND BRITANNIA DABUR MARICO TATACONSUM GODREJCP COLPAL",
+    "OIL_GAS": "RELIANCE ONGC IOC BPCL HPCL GAIL PETRONET OIL",
+    "POWER": "NTPC POWERGRID TATAPOWER ADANIGREEN ADANIPOWER NHPC",
+    "CAPITAL_GOODS": "BHEL SIEMENS ABB CGPOWER",
+    "INFRA": "LT",
+    "EMS": "KAYNES SYRMA DIXON AMBER",
+    "TELECOM": "BHARTIARTL IDEA INDUSTOWER",
+    "RETAIL": "TRENT DMART",
+    "INTERNET": "ZOMATO SWIGGY",
+}
+SWING_SECTOR_OF = {symbol: sector for sector, symbols in SWING_SECTORS.items() for symbol in symbols.split()}
+
+
 def build_controlled_candidate_universe(
     stock_candidates: list[dict],
     controlled_symbols: list[str],
@@ -251,12 +279,11 @@ def main():
                 print(f"         - ❌ {sym}: {rsn}")
 
         # P1: Sector Concentration Cap (Max 2 stocks per sector group)
-        from src.scanners.run_options_intraday_scan_powerful_sl import get_stock_sector
         sector_counts = {}
         diversified_ranked = []
         for cand in safe_ranked:
             sym = cand.get("symbol", "")
-            sec = get_stock_sector(sym)
+            sec = SWING_SECTOR_OF.get(str(sym).upper().strip())
             if sec and sector_counts.get(sec, 0) >= 2:
                 print(f"      🛡️ Sector Concentration Cap: Skipping {sym} (Sector '{sec}' already has 2 candidates in this batch).")
                 continue
