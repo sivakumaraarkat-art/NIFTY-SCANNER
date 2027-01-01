@@ -2913,6 +2913,8 @@ class PaperTradeManager:
         target_points = self._compute_dynamic_target(risk, report, bias)
         self.target = float(option_ltp) + target_points
 
+        if v16_rules.enabled(self):
+            return      # v16_rules.setup_risk replaces these levels and logs the real ones
         noise_floor = self.stop_loss - getattr(self, "v14_sl_noise_buffer", 4.0)
         print(
             f"[{self._now()}] V14 RISK SETUP | "

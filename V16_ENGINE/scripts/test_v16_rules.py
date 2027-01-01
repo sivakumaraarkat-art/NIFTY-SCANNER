@@ -62,6 +62,19 @@ class V16Tests(unittest.TestCase):
         self.assertAlmostEqual(self._open(50).v14_initial_risk_points, 8.0)    # floor
         self.assertAlmostEqual(self._open(300).v14_initial_risk_points, 18.0)  # cap
 
+    def test_log_shows_the_levels_the_trade_uses(self):
+        import contextlib, io
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.p.current_trade_id = "1"
+            self.p._v14_init_trade_state(25407.95, 193.95, GOOD, "BEARISH")
+            p = self._open(193.95)
+        text = out.getvalue()
+        self.assertNotIn("V14 RISK SETUP", text)
+        self.assertIn(f"SL={p.stop_loss:.2f}", text)
+        self.assertIn("SL=176.49", text)
+        self.assertIn("TARGET=235.84", text)
+
     def test_expiry_day_risk_and_strong_target(self):
         p = self._open(150, expiry=date(2026, 12, 16))
         self.assertTrue(p.v16_expiry_day)

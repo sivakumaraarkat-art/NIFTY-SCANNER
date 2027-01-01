@@ -91,6 +91,9 @@ def setup_risk(paper, option_ltp, report):
     paper.target = premium + target
     paper.v14_sl_noise_buffer = risk * NOISE_R
     paper.v16_expiry_day = expiry_day
+    print(f"[{paper._now()}] V16 RISK SETUP | OPTION={premium:.2f} | "
+          f"SL={paper.stop_loss:.2f} ({risk:.1f}pts) | TARGET={paper.target:.2f} ({target:.1f}pts) | "
+          f"EMERGENCY_SL={paper.v14_emergency_sl:.2f}")
 
 
 def _notify(paper, option_ltp, nifty_ltp, old_sl, new_sl, reason):
