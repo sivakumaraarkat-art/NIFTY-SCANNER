@@ -202,11 +202,60 @@ def render_report() -> str | None:
     )
 
 
+# rule name in rejected_trade_record.py -> plain words for the message
+WHY = {"price gap too wide": "bid-ask spread too wide", "option already ran up": "option had already run up",
+       "no buyers or sellers": "no buyers or sellers in the option", "volatility too high": "option volatility too high",
+       "low score or trade limit": "score too low or trade limit reached"}
+SCAN_LOG = Path(os.getenv("INTRADAY_CRON_LOG", str(ROOT.parent / "cron_logs" / "cron_intraday.log")))
+
+
+def todays_rejections() -> tuple[int, dict[str, dict[str, Any]]]:
+    """(finished scans today, stock -> last reason it was stopped), read from the scan log."""
+    from src.scanners.rejected_trade_record import read_log
+    today = datetime.now(IST).date()
+    scans = [s for s in read_log(SCAN_LOG.read_text(encoding="utf-8", errors="replace"))
+             if s["kind"] == "intraday" and s["when"].date() == today]
+    found: dict[str, dict[str, Any]] = {}
+    for scan in scans:
+        found.update(scan["rejected"])
+    return len(scans), found
+
+
+def render_no_trades() -> str:
+    """The message for a day without a paper trade: that the scans ran, and what stopped the closest stocks."""
+    scans = len(list(LOG_DIR.glob(f"intraday_scan_powerful_sl_{datetime.now(IST):%Y%m%d}_*.json")))
+    head = ui.header("⚪", "Intraday options · no trades today", f"{datetime.now(IST):%a %d %b %Y} · {ui.plural(scans, 'scan')} ran")
+    if not scans:
+        return ui.join(head, "⚠️ No scan ran today: please check the VM.", ui.footer("paper"))
+    try:
+        _, found = todays_rejections()
+    except Exception as exc:
+        print(f"Warning: reasons could not be read: {type(exc).__name__}: {exc}")
+        return ui.join(head, "No stock passed every rule. The reasons could not be read.", ui.footer("paper"))
+    slow = [s for s, x in found.items() if x["rule"] == "stock moved too little"]
+    close = [(s, x) for s, x in found.items() if x["rule"] != "stock moved too little"]
+    lines = []
+    for symbol, x in close[:8]:
+        detail = x.get("detail", "")
+        extra = f" ({detail})" if ">" in detail or "<" in detail or detail.startswith("IV ") else ""
+        lines.append(f"▫️ <b>{ui.esc(symbol)}</b>{' ' + x['side'] if x.get('side') else ''}: "
+                     f"{ui.esc(WHY.get(x['rule'], x['rule']) + extra)}")
+    if len(close) > 8:
+        lines.append(f"▫️ and {len(close) - 8} more")
+    if slow:
+        lines.append(f"▫️ {ui.plural(len(slow), 'stock')} moved less than {rules.INTRADAY_MIN_MOVE_PCT:g}%")
+    return ui.join(head, "No stock passed every rule, so no paper trade was taken.",
+                   "\n<b>Why</b>\n" + "\n".join(lines) if lines else "", ui.footer("paper"))
+
+
 def main() -> None:
     report = render_report()
     if not report:
-        print("No intraday monitor records found for today. Ensure the monitor ran during market hours.")
-        return
+        from src.scanners.run_options_intraday_scan_powerful_sl import is_trading_day
+        if not is_trading_day():
+            print("Not a trading day: no summary.")
+            return
+        report = render_no_trades()
     print(report)
     send_telegram_message(report)
 
