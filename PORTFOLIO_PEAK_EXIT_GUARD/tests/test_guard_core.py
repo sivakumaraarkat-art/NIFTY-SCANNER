@@ -303,3 +303,90 @@ def test_board_meeting_beats_newer_dividend_articles():
     got = gc.pick_news([_item("Indian Oil dividend yield explained", 2), _item("Indian Oil payout record date trends", 3),
                         _item("Indian Oil board to consider interim payout on 23 December", 40)], "Indian Oil IOC")
     assert "board to consider" in got[0]["title"]
+
+
+# ── old stories re-dated as new, and repeats (30-Dec-2026) ──
+WED = datetime(2026, 12, 30, 8, 45, tzinfo=gc.IST)
+COCHIN = "Defence Ministry signs Rs 498.58-crore contract with Cochin Shipyard for INS Betwa refit and re-powering"
+
+
+def _news(sym, name, *titles, at=datetime(2026, 12, 29, 19, 0, tzinfo=gc.IST)):
+    return {"symbol": sym, "last_session": date(2026, 12, 29),
+            "news": {"query": name, "items": [{"title": t, "age_h": i, "tags": gc.news_tags(t), "source": "X",
+                                                "published": at} for i, t in enumerate(titles)]}}
+
+
+def _left(r, sent=None, found=()):
+    gc.keep_new_stories([r], sent or {}, lambda q: found if found is None else list(found), WED)
+    return [it["title"] for it in r["news"]["items"]]
+
+
+def test_november_contract_with_a_new_date_is_dropped():
+    old = [(datetime(2026, 11, 11, 8, tzinfo=gc.IST), "Defence Ministry inks ₹500-cr pact with Cochin Shipyard for refit and re-powering of INS Betwa")]
+    assert _left(_news("COCHINSHIP", "Cochin Shipyard", COCHIN), found=old) == []
+
+
+def test_new_story_and_story_from_yesterday_midday_are_kept():
+    t = "Deepak C. S. ceases to be Company Secretary & Compliance Officer of NTPC Green Energy"
+    same_day = [(datetime(2026, 12, 29, 11, tzinfo=gc.IST), t)]
+    assert _left(_news("NTPCGREEN", "NTPC Green Energy", t), found=same_day) == [t]
+
+
+def test_story_already_sent_is_not_sent_again():
+    sent = {"COCHINSHIP": [{"date": "2026-12-28", "title": COCHIN}]}
+    assert _left(_news("COCHINSHIP", "Cochin Shipyard", COCHIN), sent) == []
+
+
+@pytest.mark.parametrize("a,b", [
+    ("Cochin Shipyard wins Rs 320 crore navy vessel repair order", "Cochin Shipyard wins Rs 500 crore navy vessel repair order"),
+    ("Coal India November production offtake rises sharply", "Coal India December production offtake rises sharply"),
+    ("Suzlon Q3 net profit revenue margin rise", "Suzlon Q2 net profit revenue margin rise"),
+])
+def test_different_events_are_not_the_same_story(a, b):
+    assert not gc.same_story(a, b, a.split()[0])
+
+
+def test_new_amount_on_a_running_topic_is_an_update():
+    assert not gc.same_story("SECL IPO: Coal India Subsidiary Eyes $800 Million Share Sale, Targets December 2026 DRHP Filing",
+                             "SECL IPO: Inside details from the Coal India subsidiary's DRHP", "Coal India COALINDIA")
+
+
+def test_passed_dividend_deadline():
+    t = "Indian Oil's ₹3 Interim Dividend: Dec. 29 Is the Last Day to Buy for Payout"
+    assert gc.deadline_passed(t, date(2026, 12, 30)) and not gc.deadline_passed(t, date(2026, 12, 29))
+    assert not gc.deadline_passed("Board met Dec 28, record date Jan 5", date(2026, 12, 30))
+
+
+def test_one_price_headline_per_stock_and_no_history_search_for_it():
+    r = _news("COALINDIA", "Coal India", "Coal India hits 52-week low", "Tata Motors, Coal India among stocks at 52-week lows amid selling")
+    assert len(_left(r, found=[(datetime(2026, 11, 10, 8, tzinfo=gc.IST), "Coal India hits 52-week low")])) == 1
+
+
+def test_failed_history_search_keeps_the_story_and_says_so():
+    r = _news("COCHINSHIP", "Cochin Shipyard", COCHIN)
+    assert _left(r, found=None) == [COCHIN]
+    assert "age not checked" in gc.news_messages([r], WED)[0]
+
+
+def test_recaps_dropped_and_old_sent_records_pruned():
+    assert not gc.keep_headline("2026 MCTech Scoop Rewind | Happiest Minds merger", date(2026, 12, 30))
+    assert gc.prune_sent({"A": [{"date": "2026-10-01", "title": "x"}], "B": [{"date": "2026-12-28", "title": "y"}]},
+                         date(2026, 12, 30)) == {"B": [{"date": "2026-12-28", "title": "y"}]}
+
+
+@pytest.mark.parametrize("accepted,has_news", [(1, True), (0, True), (1, False)])
+def test_briefing_sends_only_when_new_and_records_only_when_accepted(monkeypatch, tmp_path, accepted, has_news):
+    import pandas, requests                                   # noqa: F401  (load before the platform is masked)
+    with monkeypatch.context() as m:
+        m.setattr(sys, "platform", "linux")                   # the script re-wraps stdout on Windows, which hides pytest output
+        import portfolio_peak_exit_guard as pg
+    calls = []
+    monkeypatch.setattr(pg, "SENT_NEWS_FILE", tmp_path / "sent.json")
+    monkeypatch.setattr(pg, "search_news_history", lambda q: [])
+    monkeypatch.setattr(pg, "_send_text", lambda targets, text: calls.append(text) or accepted)
+    now = datetime.now(gc.IST)
+    r = _news("COCHINSHIP", "Cochin Shipyard", *([COCHIN] if has_news else []), at=now)
+    r["last_session"] = now.date() - timedelta(days=1)
+    pg.send_pre_market_news_briefing([r], targets=[{}])
+    assert len(calls) == (1 if has_news else 0)
+    assert (tmp_path / "sent.json").exists() == bool(accepted and has_news)

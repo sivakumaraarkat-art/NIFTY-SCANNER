@@ -56,6 +56,7 @@ except ImportError:
 DIVIDER = "──────────────────────"
 STATE_FILE = Path(__file__).resolve().parent / ".portfolio_state.json"
 STOP_LEDGER_FILE = Path(__file__).resolve().parent / ".portfolio_stops.json"
+SENT_NEWS_FILE = STOP_LEDGER_FILE.with_name(".portfolio_news_sent.json")
 
 # ─── ALERT MANAGEMENT CONFIGURATION ───
 # Alert cooldown and rate limiting configuration
@@ -144,16 +145,81 @@ def send_pre_market_portfolio_summary(kite, results: list[dict], targets: list[d
     return len(msgs)
 
 
-def send_pre_market_news_briefing(results: list[dict], targets: list[dict] = None) -> int:
-    """Sends the news briefing; returns the number of messages Telegram accepted."""
+def load_sent_news() -> dict:
+    try:
+        return json.loads(SENT_NEWS_FILE.read_text(encoding="utf-8")) if SENT_NEWS_FILE.exists() else {}
+    except Exception as e:
+        print(f"⚠️ Could not read the sent-news record: {e}")
+        return {}
+
+
+def record_sent_news(results: list[dict]) -> None:
+    """Remember what was sent so the same story is not sent again (60 days)."""
+    today = datetime.now(gc.IST).date()
+    sent = gc.prune_sent(load_sent_news(), today)
+    for r in results:
+        for it in (r.get("news") or {}).get("items") or []:
+            sent.setdefault(r["symbol"], []).append({"date": today.isoformat(), "title": it["title"]})
+    try:
+        tmp = SENT_NEWS_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(sent, indent=1, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(SENT_NEWS_FILE)
+    except Exception as e:
+        print(f"⚠️ Could not save the sent-news record: {e}")
+
+
+def search_news_history(query: str) -> Optional[list]:
+    """[(published, headline)] for the last 60 days, or None when Google did not answer."""
+    url = ("https://news.google.com/rss/search?q=" + requests.utils.quote(f"{query} when:60d")
+           + "&hl=en-IN&gl=IN&ceid=IN:en")
+    for wait in (1.5, 15, 30):          # Google allows about one search a second; back off when it refuses
+        time.sleep(wait)
+        try:
+            r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=8)
+            if r.status_code != 200:
+                continue
+            found = []
+            for it in ET.fromstring(r.content).findall(".//item"):
+                try:
+                    found.append((email.utils.parsedate_to_datetime(it.findtext("pubDate") or ""),
+                                  html.unescape((it.findtext("title") or "").rsplit(" - ", 1)[0].strip())))
+                except Exception:
+                    continue
+            return found
+        except Exception:
+            continue
+    return None
+
+
+def send_pre_market_news_briefing(results: list[dict], targets: list[dict] = None, dry_run: bool = False) -> int:
+    """Sends only stories that are really new; sends nothing when there are none.
+    Returns the number of messages Telegram accepted."""
     if not results:
+        return 0
+    failed = [r["symbol"] for r in results if (r.get("news") or {}).get("failed")]
+    if failed:
+        print(f"⚠️ News search failed for {len(failed)} of {len(results)}: {', '.join(failed)}")
+    count = gc.keep_new_stories(results, load_sent_news(), search_news_history,
+                                log=lambda text: print(f"   skipped · {text}"))
+    if count:
+        messages = gc.news_messages(results)
+    elif len(failed) == len(results):
+        messages = ["⚠️ <b>PORTFOLIO NEWS</b>\nThe news search did not work this morning, so news was not checked."]
+    else:
+        print("No new stories today: nothing sent.")
+        return 0
+    print("\n--- next message ---\n".join(messages))
+    if dry_run:
         return 0
     if targets is None:
         _, _, _, _, targets = find_credentials()
     sent = 0
-    for m in gc.news_messages(results):
+    for m in messages:
         sent += _send_text(targets, m)
         time.sleep(0.3)
+    if sent and count:
+        record_sent_news(results)
+    print(f"{'✅' if sent else '❌'} Pre-market news: {sent} message(s) accepted by Telegram.")
     return sent
 
 
@@ -425,11 +491,12 @@ def fetch_stock_news_and_earnings(symbol: str, query_name: str = "") -> dict:
     query_name = query_name or COMPANY_NAME_MAP.get(symbol, symbol)
     url = ("https://news.google.com/rss/search?q=" + requests.utils.quote(f'"{query_name}" when:5d')
            + "&hl=en-IN&gl=IN&ceid=IN:en")
-    items, today = [], datetime.now().date()
+    items, today, failed = [], datetime.now().date(), True
     now_utc = datetime.now(timezone.utc)
     try:
         r = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=8)
         if r.status_code == 200:
+            failed = False
             for it in ET.fromstring(r.content).findall(".//item")[:40]:
                 title = html.unescape(html.unescape((it.findtext("title") or "").rsplit(" - ", 1)[0].strip()))
                 src = it.find("source")
@@ -459,6 +526,7 @@ def fetch_stock_news_and_earnings(symbol: str, query_name: str = "") -> dict:
         "results_soon": results_soon,
         "has_news": bool(items),
         "query": query_name,
+        "failed": failed,
     }
 
 
@@ -848,10 +916,7 @@ def main():
 
     if args.pre_market_news:
         print("\n=== NEWS BRIEFING (Telegram text) ===")
-        print("\n--- next message ---\n".join(gc.news_messages(results)))
-        if args.send_telegram and not args.dry_run:
-            sent = send_pre_market_news_briefing(results)
-            print(f"{'✅' if sent else '❌'} Pre-market news: {sent} message(s) accepted by Telegram.")
+        send_pre_market_news_briefing(results, dry_run=args.dry_run or not args.send_telegram)
 
     if args.pre_market_summary:
         print("\n=== PRE-MARKET SUMMARY (Telegram text) ===")

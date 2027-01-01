@@ -144,11 +144,14 @@ JUNK_TITLE = re.compile(
     r"share price news and|penny stocks under|best .{0,20}stocks (?:under|for)|\)\s*-\s*stock analysis|"
     # quote pages, tip lists and Q&A columns (seen in the 21-Dec-2026 briefing)
     r"share price\s*$|stocks? to (?:buy|sell|trade)|buy, sell or hold|top stocks|price targets?\b|investingpro|^tech query|"
-    r"corporate actions: latest", re.I)
+    r"corporate actions: latest|"
+    # year-end recaps and quote pages (seen in the 28 to 30-Dec-2026 briefings)
+    r"\brewind\b|year in review|year[- ]ender|\brecap\b|market cap\s*[–-]|interactive stock chart|"
+    r"insider ownership and holdings|^live .*technical analysis", re.I)
 
 # Publishers seen re-dating months-old filings as new (20-Dec-2026 check: a Nov-2023 order, June toll data,
 # Q1 results and a 2-Dec CCI approval all came back as "last 24h").
-UNRELIABLE_DATE_SOURCES = {"scanx.trade"}
+UNRELIABLE_DATE_SOURCES = {"scanx.trade", "youtube.com", "m.youtube.com"}   # YouTube: tip videos, not news
 
 
 def quarter_end(q: int, fy2: int) -> date:
@@ -319,6 +322,131 @@ def last_market_close(results: List[Dict[str, Any]], now: datetime) -> datetime:
     return datetime(day.year, day.month, day.day, 15, 30, tzinfo=IST)
 
 
+# ── old stories that come back with a new date (30-Dec-2026: an 11-Nov Cochin Shipyard contract was sent as new) ──
+SENT_KEEP_DAYS = 60
+PRICE_STORY = re.compile(r"52[- ]?week|(?:shares?|stock) (?:price )?(?:climb|jump|fall|fell|rise|rose|slip|slid|surge|drop|gain|rall|hit|soar|sink|down|up\b)|"
+                         r"(?:upper|lower) circuit|material price movement", re.I)
+_LAST_DAY = re.compile(r"last (?:day|date|chance)|ex-(?:dividend|date|bonus|split)|record date", re.I)
+_MON = r"(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*"
+# words too common in company headlines to show that two stories are the same one
+_COMMON_WORDS = {"crore", "crores", "lakh", "shares", "share", "stock", "stocks", "price", "order", "orders", "wins",
+                 "bags", "secures", "signs", "company", "india", "indian", "worth", "after", "has", "have", "will",
+                 "are", "was", "per", "over", "across", "more", "than", "rs", "inr", "today", "news"}
+
+
+def _title_dates(title: str, today: date) -> List[date]:
+    found = [(d, m) for d, m in re.findall(r"\b(\d{1,2})(?:st|nd|rd|th)?\s+" + _MON + r"\b", title, re.I)] + \
+            [(d, m) for m, d in re.findall(r"\b" + _MON + r"\.?\s+(\d{1,2})\b", title, re.I)]
+    out = []
+    for d, m in found:
+        options = []
+        for year in (today.year - 1, today.year, today.year + 1):
+            try:
+                options.append(date(year, _MONTHS[m[:3].lower()], int(d)))
+            except ValueError:
+                pass
+        if options:
+            out.append(min(options, key=lambda x: abs((x - today).days)))
+    return out
+
+
+def deadline_passed(title: str, today: date) -> bool:
+    """"Dec. 29 is the last day to buy", read on 30 Dec. Any date still ahead keeps the headline."""
+    dates = _title_dates(title, today) if _LAST_DAY.search(title) else []
+    return bool(dates) and max(dates) < today
+
+
+def _numbers(title: str) -> set:
+    """Amounts in a headline, without years, dates and quarter names."""
+    t = re.sub(r"\b\d{1,2}(?:st|nd|rd|th)?\s+" + _MON + r"\b|\b" + _MON + r"\.?\s+\d{1,2}\b|\b(?:FY|Q)\s*'?\d+|\b20\d\d\b",
+               " ", title.replace(",", ""), flags=re.I)
+    return {float(n) for n in re.findall(r"(?<![\w.])\d+(?:\.\d+)?", t)}
+
+
+def same_story(a: str, b: str, name: str = "") -> bool:
+    """True when headline a (the new one) reports the same event as b in different words. Different amounts, quarters or
+    months mean different events ("Rs 320 crore order" is not "Rs 500 crore order")."""
+    if " ".join(a.lower().split()) == " ".join(b.lower().split()):
+        return True
+    for pattern in (r"\bQ([1-4])\b", r"\b" + _MON + r"\b"):
+        x, y = ({v.lower() for v in re.findall(pattern, t, re.I)} for t in (a, b))
+        if x and y and not x & y:
+            return False
+    na, nb = _numbers(a), _numbers(b)
+    if na and nb and not any(abs(x - y) <= 0.02 * max(x, y) for x in na for y in nb):
+        return False
+    common = {w[:6] for w in _COMMON_WORDS}
+    wa, wb = _story_words(a, name) - common, _story_words(b, name) - common
+    shared = len(wa & wb)
+    # an amount the older headline did not have may be a real update: then most of the new headline must match
+    size = len(wa) if na and not nb else min(len(wa), len(wb))
+    return shared >= 3 and shared / size >= 0.5
+
+
+def history_query(title: str, name: str) -> str:
+    """Search text for one story: the company name and the headline's most telling words, names and numbers first."""
+    skip = _SAME_STORY_SKIP | _COMMON_WORDS | set(re.findall(r"[a-z0-9]+", name.lower()))
+    words = [w for w in re.findall(r"[^\W_][\w.]*", title.replace(",", "")) if len(w) > 2 and w.lower().strip(".") not in skip]
+    ranked = sorted(range(len(words)), key=lambda i: (not (words[i].isupper() or words[i][0].isdigit()),
+                                                      not words[i][0].isupper(), -len(words[i])))[:4]
+    return " ".join([f'"{name}"'] + [words[i].strip(".") for i in sorted(ranked)])
+
+
+def prune_sent(sent: Dict[str, List[Dict[str, str]]], today: date) -> Dict[str, List[Dict[str, str]]]:
+    oldest = (today - timedelta(days=SENT_KEEP_DAYS)).isoformat()
+    kept = {sym: [x for x in rows if x.get("date", "") >= oldest] for sym, rows in sent.items()}
+    return {sym: rows for sym, rows in kept.items() if rows}
+
+
+def keep_new_stories(results: List[Dict[str, Any]], sent: Dict[str, List[Dict[str, str]]], search_history,
+                     now: Optional[datetime] = None, log=lambda text: None) -> int:
+    """Leaves only genuinely new stories in each holding's news; returns how many are left.
+    A story is old if it was sent before, or if search_history(query) shows it was already out before the
+    previous morning's briefing (08:45 on the last trading day). search_history returns [(published, title)],
+    or None when the search failed: the story is then kept and marked "age not checked"."""
+    now = (now or datetime.now(IST)).astimezone(IST)
+    today, since = now.date(), last_market_close(results, now)
+    cutoff = since.replace(hour=8, minute=45)
+    total = 0
+    for r in results:
+        news, sym = r.get("news") or {}, r["symbol"]
+        name = news.get("query", "") or sym
+        fresh = [it for it in news.get("items") or [] if it.get("published") and it["published"] >= since]
+        kept, price_seen = [], False
+        for it in pick_news(fresh, f"{name} {sym}", limit=6):
+            if len(kept) == MAX_NEWS_PER_STOCK:
+                break
+            title, is_price = it["title"], bool(PRICE_STORY.search(it["title"]))
+            if deadline_passed(title, today):
+                log(f"{sym}: date already passed: {title}")
+                continue
+            if is_price and price_seen:
+                log(f"{sym}: second price headline: {title}")
+                continue
+            # a new low or a new jump is new each time, so price headlines are only dropped when word for word the same
+            old = next((x for x in sent.get(sym, []) if x["title"].lower() == title.lower()
+                        or (not is_price and same_story(title, x["title"], f"{name} {sym}"))), None)
+            if old:
+                log(f"{sym}: already sent {old['date']}: {title}")
+                continue
+            if not is_price:
+                found = search_history(history_query(title, name))
+                if found is None:
+                    it = {**it, "unchecked": True}
+                else:
+                    first = min((d for d, t in found if d < cutoff and mentions_company(t, name, sym)
+                                 and same_story(title, t, f"{name} {sym}")), default=None)
+                    if first:
+                        log(f"{sym}: first published {first.astimezone(IST):%d %b}: {title}")
+                        continue
+            price_seen = price_seen or is_price
+            kept.append(it)
+        if news:
+            news["items"] = kept
+        total += len(kept)
+    return total
+
+
 def news_messages(results: List[Dict[str, Any]], now: Optional[datetime] = None, limit: int = 3800) -> List[str]:
     """Portfolio news published since the last market close, grouped by importance. Holdings without fresh
     news are skipped. Every headline carries its date, time (IST) and publisher."""
@@ -341,7 +469,8 @@ def news_messages(results: List[Dict[str, Any]], now: Optional[datetime] = None,
         for it in picked:
             src = f" · {html.escape(clip(it['source'], 30), quote=False)}" if it.get("source") else ""
             block.append(f"▫️ {html.escape(clip(it['title']), quote=False)}\n"
-                         f"     🕒 <i>{news_time(it.get('published'), now)}{src}</i>")
+                         f"     🕒 <i>{news_time(it.get('published'), now)}{src}"
+                         f"{' · age not checked' if it.get('unchecked') else ''}</i>")
         groups[section].append("\n".join(block))
 
     header = (f"📰 <b>PORTFOLIO NEWS</b>\n📅 {now.strftime('%a %d %b %Y · %H:%M')} IST\n"
